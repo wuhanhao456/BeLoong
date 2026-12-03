@@ -2451,6 +2451,17 @@
 	]
 	quest.6A1268143ED70C45.quest_subtitle: "★"
 	quest.6A1268143ED70C45.title: "Mowzie's Mobs: Frostmaw"
+	quest.6B1E0C7A9D4F2A83.quest_desc: [
+		"&6Task: click the ✅ in the top-left corner"
+		""
+		"&eThe Quest Book&r is the key to the &6BeLoong&r quest screen, which contains the &6beginner tutorial&r."
+		""
+		"&cIf you lost it&r (e.g. it fell into the void or lava, or you gave it away), you can always claim a new one here."
+		""
+		"You can also press &d[E]&r to open your inventory and click the quest icon in the top-left corner to open the quests directly."
+	]
+	quest.6B1E0C7A9D4F2A83.quest_subtitle: "Reclaim it any time if lost"
+	quest.6B1E0C7A9D4F2A83.title: "&bReclaim the Quest Book"
 	quest.6B64D3D885D9E1A9.quest_desc: ["{ \"text\": \"Click to jump to boss introduction\", \"underlined\": true, \"color\": green, \"clickEvent\": { \"action\": \"change_page\", \"value\": \"055D72E0BC34E041\" } }"]
 	quest.6B64D3D885D9E1A9.quest_subtitle: "Kill the Cursed Winged Wraith and submit its drops"
 	quest.6B64D3D885D9E1A9.title: "Crowning the Throne of Ice"

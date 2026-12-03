@@ -3938,6 +3938,17 @@
 	]
 	quest.6A58A66A56D019BC.quest_subtitle: "这是自爆卡车"
 	quest.6A58A66A56D019BC.title: "终极傀儡"
+	quest.6B1E0C7A9D4F2A83.quest_desc: [
+		"&6任务：点击左上角的✅"
+		""
+		"&e任务书&r是打开『化龍』任务界面的钥匙，里面就是&6新手教程&r。"
+		""
+		"&c如果不小心把任务书弄丢了&r（例如掉进虚空、岩浆，或交给了别人），可以随时在这里点一下补领一本。"
+		""
+		"你也可以按&d【E】&r打开物品栏，点击左上角的任务图标直接打开任务界面。"
+	]
+	quest.6B1E0C7A9D4F2A83.quest_subtitle: "丢失后可随时补领"
+	quest.6B1E0C7A9D4F2A83.title: "&b重新领取任务书"
 	quest.6B374FA9A003150A.quest_desc: ["&6任务：击败碎裂者"]
 	quest.6B374FA9A003150A.title: "碎裂者"
 	quest.6B64D3D885D9E1A9.quest_desc: ["{ \"text\": \"点击跳转到BOSS介绍\", \"underlined\": true, \"color\": green, \"clickEvent\": { \"action\": \"change_page\", \"value\": \"055D72E0BC34E041\" } }"]
