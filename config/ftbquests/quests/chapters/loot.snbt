@@ -183,5 +183,32 @@
 			x: 0.0d
 			y: 5.25d
 		}
+		{
+			can_repeat: true
+			dependencies: ["038BE99D4FE3442D"]
+			hide_lock_icon: true
+			icon: {
+				id: "ftbquests:book"
+			}
+			id: "6B1E0C7A9D4F2A83"
+			optional: true
+			repeat_cooldown: 60
+			rewards: [{
+				auto: "enabled"
+				id: "3F7A2D9C5E1B8046"
+				item: {
+					count: 1
+					id: "ftbquests:book"
+				}
+				type: "item"
+			}]
+			size: 1.5d
+			tasks: [{
+				id: "8C4B1E6D2A7F9035"
+				type: "checkmark"
+			}]
+			x: 2.5d
+			y: 3.0d
+		}
 	]
 }
