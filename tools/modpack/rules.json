@@ -1,0 +1,96 @@
+{
+  "reference": {
+    "top_dir": "BeLoong-1.4",
+    "name_token": "BeLoong 1.4",
+    "token_prefix": "BeLoong ",
+    "output_top_dir_template": "BeLoong-{ver}",
+    "version_dir_template": ".minecraft/versions/BeLoong {ver}",
+    "output_zip_template": "『化龍』懒人包-{ver}.zip"
+  },
+  "version": {
+    "changelog": "CHANGELOG.md",
+    "changelog_regex": "^## \\[([^\\]]+)\\]",
+    "skip_tags": ["Unreleased"]
+  },
+  "asset_index_sha_policy": "base",
+  "structural_dirs": [".minecraft", ".minecraft/versions"],
+  "runtime_static_files": [".minecraft/launcher_profiles.json", ".minecraft/PCL.ini"],
+  "privacy_resets": {
+    ".minecraft/launcher_profiles.json": {
+      "profiles": {},
+      "settings": {},
+      "version": 3
+    }
+  },
+  "launcher": [
+    "PCL2启动器.exe",
+    "[JAVA21安装程序] jdk-21_windows-x64_bin.msi",
+    "PCL"
+  ],
+  "instance": {
+    "content_whitelist": [
+      {"repo": "mods", "type": "dir", "target": "mods"},
+      {"repo": "config", "type": "dir", "target": "config"},
+      {"repo": "kubejs", "type": "dir", "target": "kubejs"},
+      {"repo": "hotai", "type": "dir", "target": "hotai"},
+      {"repo": "ldlib2", "type": "dir", "target": "ldlib2"},
+      {"repo": "shaderpacks", "type": "dir", "target": "shaderpacks"},
+      {"repo": "template", "type": "dir", "target": "template"},
+      {"repo": "options.txt", "type": "file", "target": "options.txt"},
+      {"repo": "BeLoong.jar", "type": "file", "target": "BeLoong {ver}.jar"},
+      {"repo": "BeLoong.json", "type": "file", "target": "BeLoong {ver}.json", "version_json": true}
+    ],
+    "static_dirs": ["PCL"],
+    "excluded_siblings": ["{token}-natives"],
+    "excluded_from_base": [
+      {
+        "path": "{token}-natives",
+        "reason": "runtime-artifact",
+        "note": "PCL 启动时解压生成的运行产物；原 1.4 包带它是手工打包漏网"
+      },
+      {
+        "path": "tlm_custom_pack",
+        "reason": "mod-regenerated",
+        "note": "TLM mod jar 内嵌逐字节同副本，运行时会自释放；冻进 base 会钉死旧副本"
+      },
+      {
+        "path": "data/serilum/translations",
+        "reason": "downloaded-at-runtime",
+        "note": "collective 运行时在线拉取"
+      },
+      {
+        "path": "CustomSkinLoader/Core",
+        "reason": "mod-self-extracted",
+        "note": "CustomSkinLoader 运行时自释放 Core jar"
+      },
+      {
+        "path": "defaultconfigs/ftbessentials-server.snbt",
+        "reason": "generated-on-first-run",
+        "note": "首次启动生成，原包内容为空模板"
+      }
+    ],
+    "junk_dirs": [
+      "logs", ".mixin.out", "local", "downloads", "dynamic-resource-pack-cache",
+      "xaero", "fancymenu_data", "saves", "patchouli_books",
+      "moonlight-global-datapacks", "crash-reports", "screenshots", ".connector",
+      "kubejs/probe", "kubejs/exported", "config/jei/world", "config/accountsx"
+    ],
+    "junk_files": [
+      "servers.dat", "patchouli_data.json", "defaultoptions.journal.json",
+      "usercache.json", "usernamecache.json"
+    ],
+    "junk_globs": [
+      "mods/*.old", "mods/*.jar.old", "mods/*.bak",
+      "template*/playerdata", "template*/stats"
+    ],
+    "junk_globs_note": "mods/*.disabled 故意不列入垃圾：PCL2 用 .disabled 后缀做 DLC 可选模组开关；仓库 tracked 的 5 个（[DLC] c2me/DistantHorizons/ysm、记得删 emi/mobbattle）都是随包有意分发的内容，当垃圾丢弃会与内容层契约冲突。",
+    "gitignored_content": [
+      "resourcepacks",
+      "CustomSkinLoader"
+    ]
+  },
+  "expected_unpackaged": [
+    "docs", "tools", "CHANGELOG.md", "README.md", ".gitignore", "LICENSE",
+    ".github", ".gitattributes", "AGENTS.md"
+  ]
+}
