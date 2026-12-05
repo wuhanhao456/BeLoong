@@ -1,0 +1,148 @@
+{
+  "_note": "BeLoong『导入包』(CurseForge rootless zip) 构建与校验的**自包含**规则文件。import_build.py 只读本文件，不依赖仓库其它脚本或规则文件。",
+  "version": {
+    "changelog": "CHANGELOG.md",
+    "changelog_regex": "^## \\[([^\\]]+)\\]",
+    "skip_tags": [
+      "Unreleased"
+    ],
+    "note": "--version 缺省时从 CHANGELOG.md 取最新已发布版本（跳过 [Unreleased]）。"
+  },
+  "instance": {
+    "_note": "实例目录的『垃圾 / 运行时产物』排除清单：进 overrides 前按仓库相对路径剔除。来源为卡 A（t_47fa1c54）对作者原包的勘察结论。",
+    "junk_dirs": [
+      "logs",
+      ".mixin.out",
+      "local",
+      "downloads",
+      "dynamic-resource-pack-cache",
+      "xaero",
+      "fancymenu_data",
+      "saves",
+      "patchouli_books",
+      "moonlight-global-datapacks",
+      "crash-reports",
+      "screenshots",
+      ".connector",
+      "kubejs/probe",
+      "kubejs/exported",
+      "config/jei/world",
+      "config/accountsx"
+    ],
+    "junk_files": [
+      "servers.dat",
+      "patchouli_data.json",
+      "defaultoptions.journal.json",
+      "usercache.json",
+      "usernamecache.json"
+    ],
+    "junk_globs": [
+      "mods/*.old",
+      "mods/*.jar.old",
+      "mods/*.bak",
+      "template*/playerdata",
+      "template*/stats"
+    ],
+    "junk_globs_note": "mods/*.disabled 故意不列入垃圾：PCL2 用 .disabled 后缀做 DLC 可选模组开关；仓库 tracked 的 5 个（[DLC] c2me / [DLC] DistantHorizons / [DLC] ysm / 记得删 emi / 记得删 mobbattle）都是随包有意分发的内容。",
+    "excluded_from_base": [
+      {
+        "path": "tlm_custom_pack",
+        "reason": "mod-regenerated",
+        "note": "TLM mod jar 内嵌逐字节同副本，运行时自释放；打进包会钉死旧副本"
+      },
+      {
+        "path": "data/serilum/translations",
+        "reason": "downloaded-at-runtime",
+        "note": "collective 运行时在线拉取"
+      },
+      {
+        "path": "CustomSkinLoader/Core",
+        "reason": "mod-self-extracted",
+        "note": "CustomSkinLoader 运行时自释放 Core jar"
+      },
+      {
+        "path": "defaultconfigs/ftbessentials-server.snbt",
+        "reason": "generated-on-first-run",
+        "note": "首次启动生成，原包内容为空模板"
+      }
+    ]
+  },
+  "import_pack": {
+    "_note": "CurseForge『导入包』口径。mc_version / loader_id 当前值取自作者的『化龍』导入包-1.4.zip manifest；版本演进（如 1.21.2 / 新 loader）时改这里即可，代码不写死。",
+    "manifest_type": "minecraftModpack",
+    "manifest_version": 1,
+    "mc_version": "1.21.1",
+    "loader_id": "neoforge-21.1.248",
+    "loader_primary": true,
+    "author": "",
+    "name_prefix": "BeLoong ",
+    "overrides_dir": "overrides",
+    "image": "profileImage/beloong_logo.png",
+    "output_zip_template": "『化龍』导入包-{ver}.zip",
+    "compresslevel": 6,
+    "sha256_sample": 200,
+    "override_whitelist": [
+      {
+        "repo": "config",
+        "type": "dir"
+      },
+      {
+        "repo": "kubejs",
+        "type": "dir"
+      },
+      {
+        "repo": "template",
+        "type": "dir"
+      },
+      {
+        "repo": "hotai",
+        "type": "dir"
+      },
+      {
+        "repo": "ldlib2",
+        "type": "dir"
+      },
+      {
+        "repo": "options.txt",
+        "type": "file"
+      },
+      {
+        "repo": "CustomSkinLoader/CustomSkinLoader.json",
+        "type": "file"
+      }
+    ],
+    "whitelist_note": "白名单只决定『哪些 tracked 内容进 overrides』。参照包 1.4 的 overrides 树正是这 7 项；白名单外的 tracked（shaderpacks/、docs/、BeLoong.jar、README/CHANGELOG/.gitignore、tools/ 等）不进包，build 时打 WARN 清单。mods/ 单独按 mods 段处理。",
+    "mods": {
+      "_note": "命中 CurseForge 指纹的 jar 写进 manifest.files（PCL 按 projectID/fileID 下载）；未命中的 jar（私有 mod）与全部 *.disabled 原样放 overrides/mods/。",
+      "repo_dir": "mods",
+      "overrides_dir": "mods",
+      "jar_suffix": ".jar",
+      "disabled_suffix": ".disabled"
+    },
+    "assets": {
+      "_note": "logo 是从参照包 profileImage/beloong_logo.png 逐字节抽出的静态资产（113,068B，仓库里唯一允许存在的二进制）；modlist_fallback.html 是参照包 modlist.html 的快照，仅在 CF API 不可用或 --no-cf 时使用并打 WARN。",
+      "logo": "tools/modpack/assets/beloong_logo.png",
+      "logo_sha256": "1a2e0111fb57ec0517d819084dd153d34739708a1cc41e3767aec76204d52749",
+      "modlist_fallback": "tools/modpack/assets/modlist_fallback.html"
+    },
+    "curseforge": {
+      "_note": "api_base 指向官方 API；离线 / 代理自测时用 --api-base 覆盖。api_key 只从环境变量读，绝不落盘。",
+      "api_base": "https://api.curseforge.com",
+      "api_key_env": "CURSEFORGE_API_KEY",
+      "fingerprint_batch": 128,
+      "timeout": 60,
+      "user_agent": "BeLoong-modpack-tools/1"
+    }
+  },
+  "expected_unpackaged": [
+    "docs",
+    "tools",
+    "CHANGELOG.md",
+    "README.md",
+    "LICENSE",
+    "AGENTS.md",
+    ".gitignore",
+    ".gitattributes",
+    ".github"
+  ]
+}
