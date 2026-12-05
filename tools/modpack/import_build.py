@@ -3,8 +3,9 @@
 
 子命令
 ------
-build-import   仓库 tracked 内容 + CurseForge 指纹解析 → 『化龍』导入包-<ver>.zip
+build-import   仓库 tracked 内容 + packwiz 指纹解析 → 『化龍』导入包-<ver>.zip
 verify-import  导入包与参照包 / 仓库对拍，出 JSON 报告（--self-check 无参照包模式）
+selftest       cf_map / 文件名规范化 / packwiz 二进制自检
 
 导入包结构（PCL2-CE `_DetectModpackType` 判定：zip 根有 manifest.json 且
 manifestType=minecraftModpack → CurseForge type 0；PCL 解包后把 overrides/ 拷进
@@ -15,6 +16,26 @@ manifestType=minecraftModpack → CurseForge type 0；PCL 解包后把 overrides
     profileImage/beloong_logo.png      包图标（静态资产，逐字节固定）
     overrides/…                        白名单内容层（config/kubejs/template/hotai/ldlib2/options.txt）
     overrides/mods/…                   未命中 CF 的 jar + 全部 .disabled
+
+解析链（零用户 key、零 secret）
+------------------------------
+1. `tools/modpack/cf_map.json`：与 1.4 参照导入包同序的 CF 项目清单（含
+   project_id/file_id/sha1/display/author/href）。mods/ 每个 jar 先剥掉发布前缀
+   （`[xxx] `、`【xxx】 `、规则里的排除前缀）得 canonical 名：
+     * canonical 名命中且 sha1 相等 → 直接取该条目进 files[]；
+     * canonical 名不中但 sha1 命中（cf_filename 自带方括号前缀等）→ 同样进 files[]；
+     * 命中排除前缀（`记得删`）→ 直接丢弃；
+     * 名字相近但 sha1 不等（版本漂移）→ 不进 files，交给第 2 步。
+2. packwiz：未命中的 jar 硬链进临时 packwiz 包，`packwiz curseforge detect`
+   （自带 key，无需任何配置/环境变量）按 murmur2 指纹查 CF → 命中项生成
+   `<slug>.pw.toml`（project-id/file-id/hash），据此追加 files[]（排在 cf_map
+   条目之后）；仍未命中 → overrides/mods/ 原样入包。
+   指纹接口不可用/限流 → 只告警，未解析 jar 全部走 overrides，不算失败。
+3. shaderpacks/：cf_filename 完全一致且 sha1 相等 → files[]；否则 overrides/shaderpacks/。
+4. resourcepacks/：仓库无该目录（1.4 参照即如此）→ cf_map 里 3 条静态进 files[]。
+
+modlist.html 的 display/author/href：先查 cf_map（同项目 / 同名），查不到再调
+cfwidget.com 公开接口（无 key）补；超时/失败不致命，href 留空。
 
 设计约束
 --------
@@ -34,7 +55,6 @@ import os
 import random
 import re
 import shutil
-import struct
 import subprocess
 import sys
 import tarfile
@@ -46,13 +66,12 @@ import zipfile
 from fnmatch import fnmatch
 from pathlib import Path
 
-TOOL_VERSION = 1
+TOOL_VERSION = 2
 CHUNK = 1 << 20
-# CurseForge 指纹：murmur2 之前先剔除这 4 个空白字节（CF 官方客户端行为）
-CF_WHITESPACE = bytes((9, 10, 13, 32))
-_MURMUR_M = 0x5BD1E995
-_MASK32 = 0xFFFFFFFF
 VER_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]*")
+
+# 发布者加在 jar 名前的装饰前缀（`[对话框] `、`【优化】 `），解析前先剥掉
+DECOR_PREFIX_RES = (re.compile(r"^\[[^\]]*\]\s*"), re.compile(r"^【[^】]*】\s*"))
 
 # 固定时间戳 / 权限位：让产出的 zip 可复现（同样输入 → 同样字节）
 ZIP_TIMESTAMP = (2024, 8, 8, 0, 0, 0)
@@ -71,6 +90,14 @@ def log(msg: str = "") -> None:
 
 def sha256_file(path: str | os.PathLike) -> str:
     h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(CHUNK), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha1_file(path: str | os.PathLike) -> str:
+    h = hashlib.sha1()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(CHUNK), b""):
             h.update(chunk)
@@ -214,149 +241,269 @@ def write_zip_from_tree(root: Path, out_zip: Path, compresslevel: int) -> tuple[
 
 
 # ---------------------------------------------------------------------------
-# 指纹
+# 文件名规范化
 # ---------------------------------------------------------------------------
 
-def murmur2(data: bytes, seed: int = 1) -> int:
-    """MurmurHash2（32 位，结果按无符号）。"""
-    h = (seed ^ len(data)) & _MASK32
-    n = len(data)
-    nblocks = n >> 2
-    for (k,) in struct.iter_unpack("<I", memoryview(data)[:nblocks << 2]):
-        k = (k * _MURMUR_M) & _MASK32
-        k ^= k >> 24
-        k = (k * _MURMUR_M) & _MASK32
-        h = ((h * _MURMUR_M) & _MASK32) ^ k
-    tail = data[nblocks << 2:]
-    if len(tail) == 3:
-        h ^= tail[2] << 16
-    if len(tail) >= 2:
-        h ^= tail[1] << 8
-    if len(tail) >= 1:
-        h ^= tail[0]
-    if tail:
-        h = (h * _MURMUR_M) & _MASK32
-    h ^= h >> 13
-    h = (h * _MURMUR_M) & _MASK32
-    h ^= h >> 15
-    return h & _MASK32
-
-
-def cf_fingerprint_bytes(data: bytes) -> int:
-    """CurseForge 文件指纹 = murmur2(剔空白后的字节, seed=1)。"""
-    return murmur2(data.translate(None, CF_WHITESPACE), 1)
-
-
-def cf_fingerprint_file(path: str | os.PathLike) -> int:
-    with open(path, "rb") as fh:
-        return cf_fingerprint_bytes(fh.read())
-
-
-# 指纹自检向量（回归用）。来源：`murmur2(seed=1)` 在本实现先对真实 CurseForge 文件
-# 做过端到端校验之后生成，作为「别再改坏」的回归基线：
-#   * 端到端校验：lithostitched-1.7.13-neoforge-21.1.jar（projectID 936015 / fileID 8378498，
-#     852,541B）。CF API 的 fileFingerprint=1246622412，本实现算得同一值。
-#     该 jar 内含大量空格/换行，命中即同时证明「按 9/10/13/32 剔空白」正确。
-#   * 空串向量可手算复核：h=1^0=1 → h=h*m=0x5BD1E995 → h ^= h>>15（0xB7A3）= 0x5BD15E36。
-SELFTEST_CASES = (
-    ("empty", b"", 0x5BD15E36),
-    ("hello", b"hello", 0xA631918E),
-    ("abc", b"abc", 0x60A4FCC1),
-)
-
-
-def selftest_murmur2() -> list[dict]:
-    """指纹算法自检：定值向量 + 空白剔除一致性。失败抛 SystemExit。"""
-    out = []
-    for name, data, expect in SELFTEST_CASES:
-        got = murmur2(data, 1)
-        if got != expect:
-            raise SystemExit(f"murmur2 自检失败: {name} got=0x{got:08X} expect=0x{expect:08X}")
-        out.append({"case": name, "value": f"0x{got:08X}"})
-    if cf_fingerprint_bytes(b"a b\tc\nd\re ") != cf_fingerprint_bytes(b"abcde"):
-        raise SystemExit("murmur2 自检失败: 空白剔除（0x09/0x0a/0x0d/0x20）不一致")
-    out.append({"case": "whitespace-strip", "value": "ok"})
+def strip_decor_prefixes(name: str) -> str:
+    """反复剥掉 `[xxx] ` / `【xxx】 ` 之类的发布者装饰前缀。"""
+    out = name
+    changed = True
+    while changed:
+        changed = False
+        for rx in DECOR_PREFIX_RES:
+            m = rx.match(out)
+            if m and m.end() > 0:
+                out = out[m.end():]
+                changed = True
     return out
 
 
+def canonical_jar_name(name: str, exclude_prefixes: tuple[str, ...] = ()) -> str:
+    """仓库 jar 文件名 → canonical 名（剥装饰前缀、去掉 `记得删` 之类标记前缀）。"""
+    out = strip_decor_prefixes(name)
+    for pre in exclude_prefixes:
+        if pre and out.startswith(pre):
+            out = out[len(pre):].lstrip()
+            out = strip_decor_prefixes(out)
+    if out.endswith(DISABLED_SUFFIX):
+        out = out[:-len(DISABLED_SUFFIX)]
+    return out
+
+
+def is_removed_jar(name: str, exclude_prefixes: tuple[str, ...] = ()) -> bool:
+    """`记得删 xxx.jar`：玩家自留目录里的“记得删掉”标记，不进包。"""
+    return any(pre and name.startswith(pre) for pre in exclude_prefixes)
+
+
+DISABLED_SUFFIX = ".disabled"
+
+
 # ---------------------------------------------------------------------------
-# CurseForge API
+# cf_map.json
 # ---------------------------------------------------------------------------
 
-class CurseForge:
-    """极简 CF API 客户端（只用到 /fingerprints 与 /mods/{id}）。"""
+class CFMap:
+    """参照导入包同序的 CF 项目清单（种子库）。"""
 
-    def __init__(self, cfg: dict, api_key: str | None, api_base: str | None = None):
-        self.base = (api_base or cfg["api_base"]).rstrip("/")
-        self.key = api_key
-        self.timeout = int(cfg.get("timeout", 60))
-        self.batch = int(cfg.get("fingerprint_batch", 128))
-        self.user_agent = cfg.get("user_agent", "BeLoong-modpack-tools/1")
+    def __init__(self, data: dict, path: Path):
+        self.path = Path(path)
+        self.mc_version = data.get("mc_version")
+        self.loader_id = data.get("loader_id")
+        self.source = data.get("source")
+        self.entries: list[dict] = list(data.get("entries") or [])
+        if not self.entries:
+            raise SystemExit(f"cf_map 为空: {self.path}")
+        self._index = {id(e): i for i, e in enumerate(self.entries)}
+        self.by_target: dict[str, list[dict]] = {}
+        self.by_name: dict[str, dict[str, dict]] = {}
+        self.by_sha1: dict[str, dict[str, dict]] = {}
+        self.by_project: dict[int, dict] = {}
+        for e in self.entries:
+            target = e.get("target") or "mods"
+            self.by_target.setdefault(target, []).append(e)
+            if e.get("cf_filename"):
+                self.by_name.setdefault(target, {})[e["cf_filename"]] = e
+            if e.get("sha1"):
+                self.by_sha1.setdefault(target, {})[e["sha1"].lower()] = e
+            pid = e.get("project_id")
+            if pid is not None:
+                self.by_project.setdefault(int(pid), e)
 
-    def _request(self, path: str, payload: dict | None = None) -> dict:
-        url = f"{self.base}{path}"
-        data = None
-        headers = {"Accept": "application/json", "User-Agent": self.user_agent}
-        if payload is not None:
-            data = json.dumps(payload).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        if self.key:
-            headers["x-api-key"] = self.key
-        req = urllib.request.Request(url, data=data, headers=headers,
-                                     method="POST" if data else "GET")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+    @classmethod
+    def load(cls, path: str | os.PathLike) -> "CFMap":
+        p = Path(path)
+        if not p.is_file():
+            raise SystemExit(f"cf_map 不存在: {p}")
+        with open(p, "r", encoding="utf-8") as fh:
+            return cls(json.load(fh), p)
 
-    def fingerprint_matches(self, fingerprints: list[int]) -> dict:
-        """返回 {"exact": {fp: {"projectID","fileID","fileName","displayName"}},
-        "unmatched": [...], "partial": {fp: ...}}。"""
-        exact: dict[int, dict] = {}
-        unmatched: list[int] = []
-        partial: dict[int, dict] = {}
-        for i in range(0, len(fingerprints), self.batch):
-            chunk = fingerprints[i:i + self.batch]
-            body = self._request("/fingerprints", {"fingerprints": chunk})
-            data = body.get("data") or {}
-            for item in data.get("exactMatches") or []:
-                f = item.get("file") or {}
-                fp = f.get("fingerprint")
-                pid = f.get("modId", item.get("modId"))
-                fid = item.get("id", f.get("id"))
-                if fp is None or pid is None or fid is None:
-                    continue
-                exact[int(fp)] = {
-                    "projectID": int(pid),
-                    "fileID": int(fid),
-                    "fileName": f.get("fileName") or "",
-                    "displayName": f.get("displayName") or "",
-                }
-            for m in data.get("partialMatches") or []:
-                f = m.get("file") or {}
-                fp = f.get("fingerprint")
-                if fp is None:
-                    continue
-                partial[int(fp)] = {
-                    "projectID": int(f.get("modId", 0)),
-                    "fileID": int(m.get("id", f.get("id", 0))) or None,
-                    "fileName": f.get("fileName") or "",
-                    "displayName": f.get("displayName") or "",
-                }
-            unmatched.extend(int(x) for x in (data.get("unmatchedFingerprints") or []))
-        return {"exact": exact, "unmatched": unmatched, "partial": partial}
+    def index_of(self, entry: dict) -> int:
+        return self._index[id(entry)]
 
-    def mod_info(self, project_id: int) -> dict | None:
+    def entries_for(self, target: str) -> list[dict]:
+        return self.by_target.get(target, [])
+
+    def lookup_name(self, target: str, name: str) -> dict | None:
+        return self.by_name.get(target, {}).get(name)
+
+    def lookup_sha1(self, target: str, sha1: str) -> dict | None:
+        return self.by_sha1.get(target, {}).get((sha1 or "").lower())
+
+    def lookup_project(self, project_id: int) -> dict | None:
+        return self.by_project.get(int(project_id))
+
+    def match_jar(self, target: str, canonical_name: str, sha1: str) -> tuple[dict | None, str | None]:
+        """canonical 名 + sha1 → 条目；名字不中时退回 sha1 命中。"""
+        entry = self.lookup_name(target, canonical_name)
+        if entry is not None and (entry.get("sha1") or "").lower() == sha1.lower():
+            return entry, "name+sha1"
+        entry = self.lookup_sha1(target, sha1)
+        if entry is not None:
+            return entry, "sha1"
+        return None, None
+
+
+# ---------------------------------------------------------------------------
+# packwiz 指纹解析
+# ---------------------------------------------------------------------------
+
+def parse_pw_toml(text: str) -> dict:
+    """解析 packwiz 生成的 .pw.toml（只需 project-id/file-id/filename/hash/name）。"""
+
+    def grab(pattern: str) -> str | None:
+        m = re.search(pattern, text, re.MULTILINE)
+        return m.group(1) if m else None
+
+    project_id = grab(r'^project-id\s*=\s*"?(\d+)"?')
+    file_id = grab(r'^file-id\s*=\s*"?(\d+)"?')
+    return {
+        "name": grab(r'^name\s*=\s*"([^"]*)"'),
+        "filename": grab(r'^filename\s*=\s*"([^"]*)"'),
+        "sha1": (grab(r'^hash\s*=\s*"?([0-9a-fA-F]{40})"?') or "").lower() or None,
+        "project_id": int(project_id) if project_id else None,
+        "file_id": int(file_id) if file_id else None,
+    }
+
+
+class Packwiz:
+    """临时 packwiz 包 + `curseforge detect`（内嵌 key，零配置）。"""
+
+    def __init__(self, bin_path: Path, workdir: Path, mc_version: str,
+                 loader_id: str, timeout: int = 900):
+        self.bin = Path(bin_path)
+        self.workdir = Path(workdir)
+        self.pack_dir = self.workdir / "pack"
+        self.conf_dir = self.workdir / "conf"
+        self.mod_dir = self.pack_dir / "mods"
+        self.mc_version = mc_version
+        self.loader_id = loader_id
+        self.timeout = int(timeout)
+
+    # -- 内部 ------------------------------------------------------------
+    def _loader_args(self, loader_id: str) -> list[str]:
+        loader, _, ver = loader_id.partition("-")
+        if not loader or not ver:
+            raise SystemExit(f"loader_id 格式应为 <loader>-<version>: {loader_id!r}")
+        return ["--mc-version", self.mc_version, "--modloader", loader,
+                f"--{loader}-version", ver]
+
+    def _argv(self, *args: str) -> list[str]:
+        return [str(self.bin),
+                "--config", str(self.conf_dir / "packwiz.toml"),
+                "--cache", str(self.conf_dir / "cache"), *args]
+
+    def _run(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(self._argv(*args), cwd=str(self.pack_dir),
+                              capture_output=True, text=True, timeout=self.timeout)
+
+    # -- 对外 ------------------------------------------------------------
+    def detect(self, jars: dict[str, Path]) -> tuple[dict[str, dict], str]:
+        """jars: {jar 文件名: 本机路径} → ({jar 文件名: 命中信息}, 日志尾巴)。
+
+        命中信息含 projectID/fileID/cfFileName/display（packwiz 的 name 字段）。
+        """
+        if not jars:
+            return {}, ""
+        self.pack_dir.mkdir(parents=True, exist_ok=True)
+        self.conf_dir.mkdir(parents=True, exist_ok=True)
+        self.mod_dir.mkdir(parents=True, exist_ok=True)
+        init = self._run("init", "-y", "--name", "beloong-detect", "--author", "",
+                         "--version", "0", *self._loader_args(self.loader_id))
+        if init.returncode != 0:
+            raise RuntimeError("packwiz init 失败: "
+                               + ((init.stderr or init.stdout).strip()[:400]))
+        srcs: dict[str, Path] = {}
+        for name, src in jars.items():
+            dst = self.mod_dir / name
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+            srcs[name] = Path(src)
+        proc = self._run("curseforge", "detect")
+        output = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if proc.returncode != 0:
+            raise RuntimeError(f"packwiz curseforge detect 失败(rc={proc.returncode}): "
+                               + output[-400:])
+        hits: dict[str, dict] = {}
+        for toml_path in sorted(self.mod_dir.glob("*.pw.toml")):
+            meta = parse_pw_toml(toml_path.read_text(encoding="utf-8", errors="replace"))
+            if meta.get("project_id") is None or meta.get("file_id") is None:
+                continue
+            name = meta.get("filename") or ""
+            if name not in srcs and meta.get("sha1"):
+                for cand, src in srcs.items():
+                    if sha1_file(src) == meta["sha1"]:
+                        name = cand
+                        break
+            if name not in srcs:
+                continue
+            hits[name] = {
+                "projectID": meta["project_id"],
+                "fileID": meta["file_id"],
+                "cfFileName": meta.get("filename"),
+                "display": meta.get("name") or "",
+            }
+        return hits, output
+
+
+# ---------------------------------------------------------------------------
+# modlist 元数据（cf_map → cfwidget.com → 兜底）
+# ---------------------------------------------------------------------------
+
+class ModMeta:
+    """files 条目的 display/author/href。零 key：cf_map 优先，cfwidget 公开接口兜底。"""
+
+    def __init__(self, cfmap: CFMap, cfg: dict):
+        self.cfmap = cfmap
+        self.base = (cfg.get("cfwidget_base") or "https://api.cfwidget.com").rstrip("/")
+        self.timeout = int(cfg.get("timeout", 20))
+        self.user_agent = cfg.get("user_agent") or f"BeLoong-modpack-tools/{TOOL_VERSION}"
+        self.cache: dict[int, dict] = {}
+        self.stats = {"cf_map": 0, "cfwidget": 0, "fallback": 0, "failed": []}
+
+    def info(self, project_id: int, name_hint: str | None = None) -> dict:
+        pid = int(project_id)
+        if pid in self.cache:
+            return self.cache[pid]
+        entry = self.cfmap.lookup_project(pid)
+        if entry is not None:
+            out = {"display": entry.get("display") or name_hint or f"Project {pid}",
+                   "author": entry.get("author") or "",
+                   "href": entry.get("href") or ""}
+            self.stats["cf_map"] += 1
+        else:
+            fetched = self._cfwidget(pid)
+            if fetched is not None:
+                out = {"display": fetched["title"] or name_hint or f"Project {pid}",
+                       "author": fetched["author"], "href": fetched["href"]}
+                self.stats["cfwidget"] += 1
+            else:
+                out = {"display": name_hint or f"Project {pid}", "author": "", "href": ""}
+                self.stats["fallback"] += 1
+                self.stats["failed"].append(pid)
+        self.cache[pid] = out
+        return out
+
+    def _cfwidget(self, project_id: int) -> dict | None:
+        req = urllib.request.Request(f"{self.base}/{project_id}",
+                                     headers={"User-Agent": self.user_agent,
+                                              "Accept": "application/json"})
         try:
-            body = self._request(f"/mods/{project_id}")
-        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
             return None
-        data = body.get("data") or {}
-        authors = data.get("authors") or []
-        return {
-            "name": data.get("name") or f"Project {project_id}",
-            "slug": data.get("slug") or "",
-            "author": ", ".join(a.get("name", "") for a in authors) or "",
-            "links": data.get("links") or {},
-        }
+        if not isinstance(data, dict):
+            return None
+        authors = []
+        for member in data.get("members") or []:
+            who = member.get("username") or member.get("title") or ""
+            if who and who not in authors:
+                authors.append(who)
+        urls = data.get("urls") or {}
+        href = urls.get("curseforge") or urls.get("project") or ""
+        return {"title": data.get("title") or "", "author": ", ".join(authors), "href": href}
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +544,15 @@ class ImportRules:
 
     def assets(self) -> dict:
         return self.cfg["assets"]
+
+    def packwiz_cfg(self) -> dict:
+        return self.cfg["packwiz"]
+
+    def metadata_cfg(self) -> dict:
+        return self.cfg.get("metadata") or {}
+
+    def exclude_jar_prefixes(self) -> tuple[str, ...]:
+        return tuple(self.mods_cfg().get("exclude_jar_prefixes") or ())
 
     def is_junk(self, rel: str) -> str | None:
         """rel 是仓库相对路径（如 kubejs/probe/x.js）；命中垃圾/排除规则时返回原因。"""
@@ -445,41 +601,21 @@ def _stage_hardlink(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def _render_modlist(entries: list[dict]) -> bytes:
+def _render_modlist(items: list[dict]) -> bytes:
+    """{"display","author","href"} 列表 → modlist.html（<ul><li><a> 结构）。"""
     lines = ["\ufeff<ul>"]
-    for e in entries:
-        slug = e.get("slug") or ""
-        if slug:
-            href = f"https://www.curseforge.com/minecraft/mc-mods/{slug}"
-        else:
-            href = e.get("links", {}).get("websiteUrl") or \
-                f"https://www.curseforge.com/projects/{e['projectID']}"
-        name = html.escape(e["name"], quote=False)
-        author = html.escape(e["author"], quote=False)
-        lines.append(f'<li><a href="{html.escape(href, quote=True)}">'
-                     f"{name} (by {author})</a></li>")
+    for e in items:
+        display = html.escape(e.get("display") or "", quote=False)
+        author = html.escape(e.get("author") or "", quote=False)
+        href = html.escape(e.get("href") or "", quote=True)
+        lines.append(f'<li><a href="{href}">{display} (by {author})</a></li>')
     lines.append("</ul>")
     return ("\r\n".join(lines) + "\r\n").encode("utf-8")
 
 
-def _load_fallback_modlist(imp: ImportRules, reference_zip: Path | None,
-                           repo: Path, ref: str) -> tuple[bytes, str]:
-    """API 不可用 / --no-cf 时的 modlist.html：优先参照包，其次仓库内静态快照。"""
-    if reference_zip and reference_zip.is_file():
-        with zipfile.ZipFile(reference_zip) as zf:
-            return zf.read("modlist.html"), f"reference:{reference_zip.name}"
-    asset = imp.assets().get("modlist_fallback")
-    if asset:
-        path = repo / asset
-        if path.is_file():
-            return path.read_bytes(), f"asset:{asset}"
-        try:
-            blob = git(repo, "show", f"{ref}:{asset}", binary=True)
-            assert isinstance(blob, bytes)
-            return blob, f"asset:{asset}"
-        except SystemExit:
-            pass
-    raise SystemExit("缺少 modlist.html 回退源（--reference 或 assets.modlist_fallback）")
+def _resolve_tool_path(repo: Path, rel: str) -> Path:
+    p = Path(rel)
+    return p if p.is_absolute() else repo / p
 
 
 def cmd_build_import(args, imp: ImportRules) -> int:
@@ -492,28 +628,42 @@ def cmd_build_import(args, imp: ImportRules) -> int:
         raise SystemExit(f"版本号不合法: {ver!r}")
     out_zip = (Path(args.out) if args.out else
                Path.cwd() / imp.out_zip_name(ver)).resolve()
+    if out_zip.is_dir() or not out_zip.suffix:
+        out_zip = (out_zip / imp.out_zip_name(ver)).resolve()
     out_zip.parent.mkdir(parents=True, exist_ok=True)
 
-    api_key = os.environ.get(imp.cfg["curseforge"]["api_key_env"])
-    no_cf = bool(args.no_cf)
-    if not no_cf and not api_key:
-        log("WARN: 未设置 CURSEFORGE_API_KEY，自动降级为 --no-cf（files 列表留空）")
-        no_cf = True
+    warnings: list[str] = []
+    exclude_prefixes = imp.exclude_jar_prefixes()
 
-    selftest_murmur2()
+    # ---- cf_map / packwiz 工具 ----
+    cfmap_path = args.cf_map or _resolve_tool_path(repo, imp.packwiz_cfg()["cf_map"])
+    cfmap = CFMap.load(cfmap_path)
+    if cfmap.mc_version and cfmap.mc_version != imp.mc_version:
+        warnings.append(f"cf_map mc_version={cfmap.mc_version} 与本包 {imp.mc_version} 不同")
+    pw_cfg = imp.packwiz_cfg()
+    pw_bin = Path(args.packwiz) if args.packwiz else _resolve_tool_path(repo, pw_cfg["bin"])
+    if not pw_bin.is_file():
+        raise SystemExit(f"packwiz 二进制不存在: {pw_bin}")
+    if not os.access(pw_bin, os.X_OK):
+        raise SystemExit(f"packwiz 二进制不可执行（chmod +x）: {pw_bin}")
+    expect_sha = (pw_cfg.get("bin_sha256") or "").lower()
+    if expect_sha:
+        got = sha256_file(pw_bin)
+        if got != expect_sha:
+            warnings.append(f"packwiz 二进制 sha256 与 rules 不一致: {got}（rules 期望 {expect_sha}）")
+    log(f"cf_map: {len(cfmap.entries)} 条（{cfmap_path}）；packwiz: {pw_bin}")
 
     tracked = git_ls_tree(repo, ref)          # {path: size}
     mods_cfg = imp.mods_cfg()
     mods_dir = mods_cfg["repo_dir"].strip("/") + "/"
     jar_suffix = mods_cfg.get("jar_suffix", ".jar")
-    disabled_suffix = mods_cfg.get("disabled_suffix", ".disabled")
+    disabled_suffix = mods_cfg.get("disabled_suffix", DISABLED_SUFFIX)
 
     mods_tracked = {p: s for p, s in tracked.items() if p.startswith(mods_dir)}
     split = {p: s for p, s in tracked.items() if not p.startswith(mods_dir)}
 
     # ---- overrides 内容层（白名单 − 垃圾/运行时排除） ----
     override_files: dict[str, int] = {}
-    warnings: list[str] = []
     skipped_junk: dict[str, str] = {}
     for rel, size in split.items():
         orel = override_rel(imp, rel)
@@ -542,19 +692,26 @@ def cmd_build_import(args, imp: ImportRules) -> int:
     if untracked_wl:
         warnings.append("白名单文件仓库未 tracked（不入包）: " + ", ".join(untracked_wl))
 
-    # ---- mods：指纹解析 ----
+    # ---- mods：先按文件名/后缀分类 ----
     jar_names = sorted(p for p in mods_tracked if p.endswith(jar_suffix))
-    disabled_names = sorted(p for p in mods_tracked if p.endswith(disabled_suffix))
+    disabled_all = sorted(p for p in mods_tracked if p.endswith(disabled_suffix))
     other_mods = sorted(p for p in mods_tracked
-                        if p not in set(jar_names) | set(disabled_names))
+                        if p not in set(jar_names) | set(disabled_all))
+    excluded_jar = [p for p in jar_names + disabled_all
+                    if is_removed_jar(Path(p).name, exclude_prefixes)]
+    candidates = [p for p in jar_names if p not in set(excluded_jar)]
+    disabled_names = [p for p in disabled_all if p not in set(excluded_jar)]
     if other_mods:
         warnings.append(f"mods/ 下非 jar/.disabled 文件 {len(other_mods)} 个，原样入 overrides/mods/: "
                         + ", ".join(Path(p).name for p in other_mods[:5]))
 
+    shader_dir = "shaderpacks/"
+    shader_names = sorted(p for p in tracked if p.startswith(shader_dir)
+                          and p.endswith(".zip"))
     log(f"仓库 tracked: {len(tracked)} 文件；overrides 内容层 {len(override_files)}；"
-        f"mods jar {len(jar_names)} / disabled {len(disabled_names)}")
+        f"mods jar {len(jar_names)}（排除 {len(excluded_jar)}）/ disabled {len(disabled_names)}；"
+        f"shaderpacks {len(shader_names)}")
 
-    exported = None
     tmpdir = None
     try:
         # 需要文件内容：overrides 与未命中 jar 都要原样入包 → 先 git archive 到临时树
@@ -563,90 +720,118 @@ def cmd_build_import(args, imp: ImportRules) -> int:
         log("git archive 导出 tracked 内容…")
         export_repo(repo, ref, export_dir)
 
-        cf_cfg = imp.cfg["curseforge"]
-        client = None if no_cf else CurseForge(cf_cfg, api_key, args.api_base)
-
         overrides_mods: dict[str, int] = {}
-        files_entries: list[dict] = []
-        hit_meta: dict[str, dict] = {}
-        fps: dict[int, str] = {}
-        if jar_names:
-            if no_cf:
-                log("--no-cf：跳过指纹计算，全部 jar 进 overrides/mods/")
-                for p in jar_names:
-                    overrides_mods[p] = mods_tracked[p]
+        map_hits: dict[int, dict] = {}       # cf_map 条目下标 → 命中记录
+        jar_sha: dict[str, str] = {}
+
+        # ---- ① mods：cf_map 命中（canonical 名 + sha1，退回 sha1） ----
+        if candidates:
+            log(f"计算 {len(candidates)} 个 jar 的 sha1…")
+            for p in candidates:
+                jar_sha[p] = sha1_file(export_dir / p)
+        unresolved: list[str] = []
+        for p in candidates:
+            name = Path(p).name
+            canonical = canonical_jar_name(name, exclude_prefixes)
+            entry, how = cfmap.match_jar("mods", canonical, jar_sha[p])
+            if entry is None:
+                unresolved.append(p)
+                continue
+            idx = cfmap.index_of(entry)
+            if idx in map_hits:
+                warnings.append(f"cf_map 同一 fileID 被两个 jar 命中: "
+                                f"{Path(map_hits[idx]['jar']).name} / {name}")
+                overrides_mods[p] = mods_tracked[p]
+                continue
+            map_hits[idx] = {"jar": p, "how": how, "entry": entry, "target": "mods"}
+        map_mods = [h for h in map_hits.values() if h["target"] == "mods"]
+        log(f"  cf_map 命中 {len(map_mods)}/{len(candidates)} 个 jar"
+            f"（name+sha1 {sum(1 for h in map_mods if h['how'] == 'name+sha1')} / "
+            f"sha1 {sum(1 for h in map_mods if h['how'] == 'sha1')}），"
+            f"待 packwiz detect {len(unresolved)}")
+
+        # ---- ② mods：packwiz detect（只在临时副本跑，命中项会被 packwiz 删除） ----
+        detect_hits: dict[str, dict] = {}
+        detect_output = ""
+        if unresolved and not args.no_detect:
+            jars = {Path(p).name: export_dir / p for p in unresolved}
+            log(f"packwiz curseforge detect：{len(jars)} 个 jar（{pw_bin.name}）…")
+            pw = Packwiz(pw_bin, tmpdir / "packwiz", imp.mc_version, imp.loader_id,
+                         int(pw_cfg.get("detect_timeout", 900)))
+            try:
+                detect_hits, detect_output = pw.detect(jars)
+                log(f"  packwiz 命中 {len(detect_hits)}/{len(unresolved)}")
+            except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+                warnings.append(f"packwiz detect 不可用（{exc}），未解析 jar 全部走 overrides/mods/")
+                detect_hits = {}
+        elif unresolved:
+            log(f"--no-detect：{len(unresolved)} 个未命中 jar 直接进 overrides/mods/")
+
+        unresolved_set = [p for p in unresolved if Path(p).name not in detect_hits]
+        for p in unresolved_set:
+            overrides_mods[p] = mods_tracked[p]
+
+        # ---- ③ shaderpacks / resourcepacks ----
+        overrides_shaders: dict[str, int] = {}
+        shader_hits = 0
+        for p in shader_names:
+            name = Path(p).name
+            entry = cfmap.lookup_name("shaderpacks", name)
+            if entry is not None and (entry.get("sha1") or "").lower() == sha1_file(export_dir / p).lower():
+                idx = cfmap.index_of(entry)
+                map_hits[idx] = {"jar": p, "how": "name+sha1", "entry": entry,
+                                 "target": "shaderpacks"}
+                shader_hits += 1
             else:
-                if client is None:
-                    raise SystemExit("内部错误: CurseForge 客户端未初始化")
-                log(f"计算 {len(jar_names)} 个 jar 的 CurseForge 指纹…")
-                fp_start = time.time()
-                for i, p in enumerate(jar_names, 1):
-                    fps[cf_fingerprint_file(export_dir / p)] = p
-                    if i % 50 == 0:
-                        log(f"  指纹 {i}/{len(jar_names)}")
-                log(f"  指纹完成 {time.time() - fp_start:.1f}s，去重后 {len(fps)} 个哈希")
-                log(f"POST {client.base}/fingerprints（{len(fps)} 个哈希，批 {client.batch}）…")
-                try:
-                    res = client.fingerprint_matches(list(fps))
-                except (urllib.error.URLError, urllib.error.HTTPError, OSError) as exc:
-                    log(f"WARN: CurseForge 指纹接口不可用（{exc}），降级为 --no-cf 语义")
-                    warnings.append(f"CF 指纹接口失败: {exc}")
-                    res = {"exact": {}, "unmatched": list(fps), "partial": {}}
-                for fp, meta in res["exact"].items():
-                    src = fps.get(fp)
-                    if src:
-                        hit_meta[src] = meta
-                for fp, meta in res["partial"].items():
-                    src = fps.get(fp)
-                    if src and src not in hit_meta and meta.get("fileID"):
-                        hit_meta[src] = meta
-                        warnings.append(f"部分匹配（同名异容）: {Path(src).name} → "
-                                        f"{meta['projectID']}/{meta['fileID']}")
-                seen = set()
-                for p in jar_names:
-                    meta = hit_meta.get(p)
-                    if not meta:
-                        overrides_mods[p] = mods_tracked[p]
-                        continue
-                    key = (meta["projectID"], meta["fileID"])
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    files_entries.append({"projectID": meta["projectID"],
-                                          "fileID": meta["fileID"],
-                                          "required": True,
-                                          "isLocked": False})
-                log(f"  CF 命中 {len(hit_meta)}/{len(jar_names)} 个 jar，"
-                    f"files 条目 {len(files_entries)}，未命中落 overrides {len(overrides_mods)}")
-                # 命中校验：抽 3 个比对 CF 显示名与本地 jar 名
-                sample = random.sample(sorted(hit_meta), min(3, len(hit_meta))) if hit_meta else []
-                checks = []
-                for p in sample:
-                    meta = hit_meta[p]
-                    local = Path(p).name
-                    same = local == meta.get("fileName") or local.endswith(meta.get("fileName", "\0"))
-                    checks.append({"jar": local, "cf_fileName": meta.get("fileName"),
-                                   "cf_displayName": meta.get("displayName"),
-                                   "name_consistent": bool(same)})
-                    if not same:
-                        warnings.append(f"CF 文件名与本地 jar 名不一致: {local} vs {meta.get('fileName')}")
-                if checks:
-                    log("  命中校验(3):")
-                    for c in checks:
-                        log(f"    {c['jar']} ↔ {c['cf_fileName']} "
-                            f"({'一致' if c['name_consistent'] else '不一致'})")
+                overrides_shaders[p] = tracked[p]
+                warnings.append(f"shaderpack 未命中 cf_map，进 overrides/: {name}")
+        rp_entries = cfmap.entries_for("resourcepacks")
+        for e in rp_entries:
+            map_hits[cfmap.index_of(e)] = {"jar": None, "how": "static", "entry": e,
+                                           "target": "resourcepacks"}
+        if any(p.startswith("resourcepacks/") for p in tracked):
+            warnings.append("仓库出现了 resourcepacks/：当前按 cf_map 静态条目处理，仓库内文件不入包")
+
+        # ---- ④ files[] 顺序：cf_map 顺序先，detect 命中追加 ----
+        ordered: list[dict] = []
+        seen_pairs: set[tuple[int, int]] = set()
+        for idx in sorted(map_hits):
+            h = map_hits[idx]
+            e = h["entry"]
+            pair = (int(e["project_id"]), int(e["file_id"]))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            ordered.append({"projectID": pair[0], "fileID": pair[1],
+                            "target": h["target"], "source": "cf_map",
+                            "entry": e, "jar": h["jar"]})
+        detect_appended = 0
+        for p in unresolved:
+            info = detect_hits.get(Path(p).name)
+            if info is None:
+                continue
+            pair = (int(info["projectID"]), int(info["fileID"]))
+            if pair in seen_pairs:
+                warnings.append(f"detect 与 cf_map 命中同一 (projectID,fileID)，已去重: {Path(p).name}")
+                continue
+            seen_pairs.add(pair)
+            ordered.append({"projectID": pair[0], "fileID": pair[1], "target": "mods",
+                            "source": "packwiz", "jar": p, "detect": info})
+            detect_appended += 1
 
         for p in disabled_names:
             overrides_mods[p] = mods_tracked[p]
         for p in other_mods:
             overrides_mods[p] = mods_tracked[p]
 
-        # ---- 组装 staging ----
+        # ---- ⑤ 组装 staging ----
         stage = tmpdir / "stage"
         stage.mkdir()
         for rel in override_files:
             _stage_hardlink(export_dir / rel, stage / "overrides" / rel)
         for rel in overrides_mods:
+            _stage_hardlink(export_dir / rel, stage / "overrides" / rel)
+        for rel in overrides_shaders:
             _stage_hardlink(export_dir / rel, stage / "overrides" / rel)
 
         assets = imp.assets()
@@ -663,35 +848,27 @@ def cmd_build_import(args, imp: ImportRules) -> int:
         (stage / Path(imp.cfg["image"])).parent.mkdir(parents=True, exist_ok=True)
         (stage / imp.cfg["image"]).write_bytes(logo_bytes)
 
-        # ---- modlist.html ----
-        modlist_mode = "fallback"
-        if files_entries and client is not None:
-            infos = {}
-            for e in files_entries:
-                info = client.mod_info(e["projectID"])
-                if info is None:
-                    warnings.append(f"modlist: /mods/{e['projectID']} 拉取失败")
-                    infos = None
-                    break
-                infos[e["projectID"]] = info
-            if infos:
-                entries = [dict(infos[e["projectID"]], projectID=e["projectID"])
-                           for e in files_entries]
-                modlist_bytes = _render_modlist(entries)
-                modlist_mode = "api"
+        # ---- ⑥ modlist.html（与 files[] 同序、同条数） ----
+        meta = ModMeta(cfmap, imp.metadata_cfg())
+        modlist_items: list[dict] = []
+        for rec in ordered:
+            if rec["source"] == "cf_map":
+                e = rec["entry"]
+                item = {"display": e.get("display") or "",
+                        "author": e.get("author") or "",
+                        "href": e.get("href") or ""}
+                if not item["href"]:
+                    item["href"] = f"https://www.curseforge.com/projects/{rec['projectID']}"
             else:
-                modlist_bytes, modlist_mode = _load_fallback_modlist(
-                    imp, Path(args.reference) if args.reference else None, repo, ref)
-                warnings.append(f"modlist.html 用回退源（{modlist_mode}）")
-        else:
-            modlist_bytes, modlist_mode = _load_fallback_modlist(
-                imp, Path(args.reference) if args.reference else None, repo, ref)
-            if no_cf:
-                warnings.append(f"modlist.html 原样复制参照（{modlist_mode}）：--no-cf 未解析 files")
+                item = meta.info(rec["projectID"],
+                                 name_hint=(rec["detect"].get("display") or "").strip() or None)
+            modlist_items.append(item)
+        modlist_bytes = _render_modlist(modlist_items)
         (stage / "modlist.html").write_bytes(modlist_bytes)
 
-        # ---- manifest.json ----
-        files_entries.sort(key=lambda e: (e["projectID"], e["fileID"]))
+        # ---- ⑦ manifest.json ----
+        files_entries = [{"projectID": r["projectID"], "fileID": r["fileID"],
+                          "required": True, "isLocked": False} for r in ordered]
         manifest = {
             "minecraft": {
                 "version": imp.mc_version,
@@ -714,10 +891,13 @@ def cmd_build_import(args, imp: ImportRules) -> int:
             stage, out_zip, int(imp.cfg.get("compresslevel", 6)))
         size = out_zip.stat().st_size
         elapsed = time.time() - t0
+        if meta.stats["fallback"]:
+            warnings.append(f"modlist 元数据缺失 {meta.stats['fallback']} 个项目（href 留空）: "
+                            + ", ".join(str(x) for x in meta.stats["failed"][:10]))
         summary = {
             "tool_version": TOOL_VERSION,
             "version": ver,
-            "mode": "no-cf" if not files_entries else "cf",
+            "mode": "packwiz",
             "output": str(out_zip),
             "size_bytes": size,
             "entries": entries,
@@ -725,24 +905,48 @@ def cmd_build_import(args, imp: ImportRules) -> int:
             "uncompressed_bytes": nbytes,
             "build_seconds": round(elapsed, 1),
             "manifest_sha256": sha256_file(stage / "manifest.json"),
-            "cf": {
-                "resolved": bool(files_entries),
-                "files_entries": len(files_entries),
-                "jar_hits": len(hit_meta),
+            "files_entries": len(files_entries),
+            "modlist_items": len(modlist_items),
+            "cf_map": {
+                "path": str(cfmap_path),
+                "entries": len(cfmap.entries),
+                "mods_hits": len(map_mods),
+                "mods_name_sha1": sum(1 for h in map_mods if h["how"] == "name+sha1"),
+                "mods_sha1_only": sum(1 for h in map_mods if h["how"] == "sha1"),
+                "shaderpacks_hits": shader_hits,
+                "resourcepacks_static": len(rp_entries),
+            },
+            "packwiz": {
+                "bin": str(pw_bin),
+                "bin_sha256": sha256_file(pw_bin),
+                "candidates": len(unresolved),
+                "hits": len(detect_hits),
+                "appended": detect_appended,
+                "output_tail": detect_output[-800:],
+            },
+            "mods": {
                 "jar_total": len(jar_names),
+                "excluded": [Path(p).name for p in excluded_jar],
+                "disabled": [Path(p).name for p in disabled_names],
+                "detect_missing": [Path(p).name for p in unresolved_set],
                 "overrides_mods": len(overrides_mods),
             },
-            "modlist_mode": modlist_mode,
+            "metadata": meta.stats,
             "override_files": len(override_files),
             "skipped_junk": len(skipped_junk),
             "warnings": warnings,
         }
         log("")
         log(f"完成: {out_zip}  {human(size)}  {entries} 条目 / {nfiles} 文件  {elapsed:.1f}s")
-        log(f"  overrides 内容层 {len(override_files)}；overrides/mods {len(overrides_mods)}；"
-            f"files {len(files_entries)}")
-        if not files_entries:
-            log("  WARN: files 列表未解析（--no-cf），导入时需 PCL 自行下载或由 overrides 提供 jar")
+        log(f"  files {len(files_entries)}（cf_map {len(map_hits)} 条 + "
+            f"packwiz 追加 {detect_appended}）；overrides/mods {len(overrides_mods)}；"
+            f"overrides 内容层 {len(override_files)}")
+        log(f"  cf_map: mods {len(map_mods)} / shaderpacks {shader_hits} / "
+            f"resourcepacks {len(rp_entries)}")
+        log(f"  mods: 排除 {len(excluded_jar)} / disabled {len(disabled_names)} / "
+            f"packwiz 未命中 {len(unresolved_set)}")
+        log(f"  modlist: {len(modlist_items)} 项（元数据 cf_map {meta.stats['cf_map']} / "
+            f"cfwidget {meta.stats['cfwidget']} / 兜底 {meta.stats['fallback']}）")
         for w in warnings:
             log("  WARN: " + w)
         if args.report:
@@ -1040,14 +1244,20 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
 
     # modlist.html 差异（内容层：模式相关，不判 fail）
     modlist_info = {}
+    files_count = len(out_manifest.get("files") or [])
     if "modlist.html" in out_entries:
         out_ml = _zip_read(outp, ["modlist.html"])["modlist.html"].decode("utf-8", "replace")
         modlist_info["output_items"] = out_ml.count("<li>")
         modlist_info["has_bom"] = out_ml.startswith("\ufeff")
+        modlist_info["files_count"] = files_count
+        modlist_info["files_count_match"] = modlist_info["output_items"] == files_count
+        if not modlist_info["files_count_match"]:
+            problems.append(f"files 条数 {files_count} != modlist li 条数 "
+                            f"{modlist_info['output_items']}")
         if refp and "modlist.html" in ref_entries:
             ref_ml = _zip_read(refp, ["modlist.html"])["modlist.html"].decode("utf-8", "replace")
             modlist_info["reference_items"] = ref_ml.count("<li>")
-            modlist_info["structure_ok"] = (out_ml.startswith("\ufeff<ul>")
+            modlist_info["structure_ok"] = (out_ml.lstrip("\ufeff").startswith("<ul>")
                                             and out_ml.rstrip().endswith("</ul>"))
             def slugs(text):
                 return set(re.findall(r"mc-mods/([^\"']+)", text))
@@ -1070,7 +1280,7 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
     elapsed = time.time() - t0
     verdict = "FAIL" if problems else "PASS"
     report.update({
-        "mode": "cf" if (out_manifest.get("files") or []) else "no-cf",
+        "mode": "packwiz" if files_count else "none",
         "verdict": verdict,
         "exit_code": 0 if verdict == "PASS" else 2,
         "problems": problems,
@@ -1096,7 +1306,7 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
                 "output_mods": len(out_mods),
                 "reference_mods": len(ref_mods),
                 "tracked_mods": len(mods_tracked),
-                "cf_files_entries": len(out_manifest.get("files") or []),
+                "files_entries": files_count,
                 "unowned": unowned[:10],
             },
         }, "modlist": modlist_info},
@@ -1122,10 +1332,12 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
     log(f"  sha256 抽样 {ov['sha256_sample']} 不一致 {ov['sha256_mismatch']}")
     md = ov["mods"]
     log(f"  mods: 产出 {md['output_mods']} / 参照 {md['reference_mods']} / "
-        f"仓库 tracked {md['tracked_mods']} / files {md['cf_files_entries']} / 无法归属 {len(unowned)}")
+        f"仓库 tracked {md['tracked_mods']} / files {md['files_entries']} / "
+        f"无法归属 {len(unowned)}")
     if modlist_info:
         log(f"modlist: {modlist_info.get('output_items')} 项（参照 "
-            f"{modlist_info.get('reference_items', '-')}）"
+            f"{modlist_info.get('reference_items', '-')}）；files 一致 "
+            f"{modlist_info.get('files_count_match')}"
             + (f"，slug 相同 {modlist_info['slug_identical']} / 增 {modlist_info['slug_added']}"
                f" / 减 {modlist_info['slug_removed']}" if "slug_added" in modlist_info else ""))
     for w in warnings:
@@ -1142,13 +1354,63 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# selftest / CLI
 # ---------------------------------------------------------------------------
 
-def cmd_selftest(args: argparse.Namespace, imp: ImportRules) -> int:
-    """指纹算法自检：定值回归向量 + 空白剔除一致性。"""
-    for item in selftest_murmur2():
-        log(f"  {item['case']}: {item['value']}")
+SELFTEST_NAME_CASES = (
+    # (仓库内文件名, 期望 canonical 名)
+    ("【优化】rhenium-1.1.0+neo.jar", "rhenium-1.1.0+neo.jar"),
+    ("[对话框] chatbox-neoforge-1.21.1-1.1.5.1.jar", "chatbox-neoforge-1.21.1-1.1.5.1.jar"),
+    ("[龙之生存：星辰龙] star_dragon-2.1.2.jar", "star_dragon-2.1.2.jar"),
+    ("[DLC] DistantHorizons-3.2.0-b-1.21.1-fabric-neoforge.jar.disabled",
+     "DistantHorizons-3.2.0-b-1.21.1-fabric-neoforge.jar"),
+    ("CrystcursedDragon-DragonSurvival-1.2.1.jar", "CrystcursedDragon-DragonSurvival-1.2.1.jar"),
+    ("【前置】【通用】Some-Mod-1.0.jar", "Some-Mod-1.0.jar"),
+)
+
+
+def cmd_selftest(args, imp: ImportRules) -> int:
+    """cf_map / 文件名规范化 / packwiz 二进制自检（不联网）。"""
+    repo = resolve_repo(args.repo)
+    pw_cfg = imp.packwiz_cfg()
+    cfmap_path = args.cf_map or _resolve_tool_path(repo, pw_cfg["cf_map"])
+    cfmap = CFMap.load(cfmap_path)
+    log(f"cf_map: {cfmap_path}  {len(cfmap.entries)} 条"
+        f"（mods {len(cfmap.entries_for('mods'))} / shaderpacks "
+        f"{len(cfmap.entries_for('shaderpacks'))} / resourcepacks "
+        f"{len(cfmap.entries_for('resourcepacks'))}）")
+    if cfmap.mc_version != imp.mc_version or cfmap.loader_id != imp.loader_id:
+        raise SystemExit(f"cf_map 的 mc/loader 与本包不一致: {cfmap.mc_version} / {cfmap.loader_id}")
+    for target in ("mods", "shaderpacks", "resourcepacks"):
+        entries = cfmap.entries_for(target)
+        missing = [x for x in entries if not (x.get("project_id") and x.get("file_id"))]
+        if missing:
+            raise SystemExit(f"cf_map {target} 有 {len(missing)} 条缺 project_id/file_id")
+
+    for name, expect in SELFTEST_NAME_CASES:
+        got = canonical_jar_name(name, imp.exclude_jar_prefixes())
+        if got != expect:
+            raise SystemExit(f"canonical_jar_name 自检失败: {name!r} → {got!r} 期望 {expect!r}")
+    for name in ("记得删 ProbeJS-8.0.3.jar", "记得删 worldedit-mod-7.3.8.jar"):
+        if not is_removed_jar(name, imp.exclude_jar_prefixes()):
+            raise SystemExit(f"排除前缀自检失败: {name!r} 应判为排除")
+
+    # files[] 唯一性（cf_map 内部不应有重复 (projectID,fileID)）
+    pairs = [(int(e["project_id"]), int(e["file_id"])) for e in cfmap.entries]
+    if len(pairs) != len(set(pairs)):
+        raise SystemExit("cf_map 存在重复 (project_id,file_id)")
+    log(f"cf_map 唯一 (projectID,fileID) {len(pairs)} 条；文件名规范化 {len(SELFTEST_NAME_CASES)} 例 PASS")
+
+    pw_bin = Path(args.packwiz) if args.packwiz else _resolve_tool_path(repo, pw_cfg["bin"])
+    if not pw_bin.is_file():
+        raise SystemExit(f"packwiz 二进制不存在: {pw_bin}")
+    if not os.access(pw_bin, os.X_OK):
+        raise SystemExit(f"packwiz 二进制不可执行（chmod +x）: {pw_bin}")
+    got_sha = sha256_file(pw_bin)
+    expect_sha = (pw_cfg.get("bin_sha256") or "").lower()
+    if expect_sha and got_sha != expect_sha:
+        raise SystemExit(f"packwiz 二进制 sha256 不符: {got_sha} 期望 {expect_sha}")
+    log(f"packwiz: {pw_bin}  sha256 {got_sha}")
     log("selftest PASS")
     return 0
 
@@ -1164,11 +1426,12 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--ref", default="HEAD", help="git ref（默认 HEAD）")
     b.add_argument("--out", default=None, help="输出 zip（默认 『化龍』导入包-<ver>.zip）")
     b.add_argument("--version", default=None, help="版本号（默认取 CHANGELOG）")
-    b.add_argument("--no-cf", action="store_true",
-                   help="不解析 CF 指纹：files=[]，全部 jar 进 overrides/mods/")
-    b.add_argument("--reference", default=None,
-                   help="参照导入包 zip（--no-cf 时用于复制 modlist.html）")
-    b.add_argument("--api-base", default=None, help="覆盖 CF API base（调试/代理用）")
+    b.add_argument("--cf-map", default=None,
+                   help="cf_map.json 路径（默认 import_rules.json 的 packwiz.cf_map）")
+    b.add_argument("--packwiz", default=None,
+                   help="packwiz 二进制路径（默认 import_rules.json 的 packwiz.bin）")
+    b.add_argument("--no-detect", action="store_true",
+                   help="跳过 packwiz 指纹解析：cf_map 未命中的 jar 全部进 overrides/mods/")
     b.add_argument("--report", default=None, help="写出构建摘要 JSON")
     b.set_defaults(func=cmd_build_import)
 
@@ -1183,7 +1446,10 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--report", default=None, help="报告 JSON 路径")
     v.set_defaults(func=cmd_verify_import)
 
-    s = sub.add_parser("selftest", help="指纹算法自检（回归向量）")
+    s = sub.add_parser("selftest", help="cf_map / 文件名规范化 / packwiz 自检（不联网）")
+    s.add_argument("--repo", default=".", help="仓库路径")
+    s.add_argument("--cf-map", default=None, help="cf_map.json 路径")
+    s.add_argument("--packwiz", default=None, help="packwiz 二进制路径")
     s.set_defaults(func=cmd_selftest)
     return p
 

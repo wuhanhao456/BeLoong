@@ -43,7 +43,7 @@
       "template*/playerdata",
       "template*/stats"
     ],
-    "junk_globs_note": "mods/*.disabled 故意不列入垃圾：PCL2 用 .disabled 后缀做 DLC 可选模组开关；仓库 tracked 的 5 个（[DLC] c2me / [DLC] DistantHorizons / [DLC] ysm / 记得删 emi / 记得删 mobbattle）都是随包有意分发的内容。",
+    "junk_globs_note": "mods/*.disabled 故意不列入垃圾：PCL2 用 .disabled 后缀做 DLC 可选模组开关，仓库 tracked 的 [DLC] c2me / [DLC] DistantHorizons / [DLC] ysm 三个随包分发（原样进 overrides/mods）。“记得删” 开头的 jar 不在此段处理，见 import_pack.mods.exclude_jar_prefixes：那些是维护者标注的待删文件，解析时整条排除、不入包。",
     "excluded_from_base": [
       {
         "path": "tlm_custom_pack",
@@ -113,25 +113,32 @@
     ],
     "whitelist_note": "白名单只决定『哪些 tracked 内容进 overrides』。参照包 1.4 的 overrides 树正是这 7 项；白名单外的 tracked（shaderpacks/、docs/、BeLoong.jar、README/CHANGELOG/.gitignore、tools/ 等）不进包，build 时打 WARN 清单。mods/ 单独按 mods 段处理。",
     "mods": {
-      "_note": "命中 CurseForge 指纹的 jar 写进 manifest.files（PCL 按 projectID/fileID 下载）；未命中的 jar（私有 mod）与全部 *.disabled 原样放 overrides/mods/。",
+      "_note": "解析链：canonical 名 / sha1 命中 cf_map 的 jar 与 packwiz curseforge detect 命中的 jar 写进 manifest.files（PCL 按 projectID/fileID 下载）；* 私有 jar（两路都没命中）与全部 *.disabled 原样放 overrides/mods/；exclude_jar_prefixes 开头的 jar 整条排除（维护者标注的待删文件，参照包不含）。",
       "repo_dir": "mods",
       "overrides_dir": "mods",
       "jar_suffix": ".jar",
-      "disabled_suffix": ".disabled"
+      "disabled_suffix": ".disabled",
+      "exclude_jar_prefixes": [
+        "记得删"
+      ]
     },
     "assets": {
-      "_note": "logo 是从参照包 profileImage/beloong_logo.png 逐字节抽出的静态资产（113,068B，仓库里唯一允许存在的二进制）；modlist_fallback.html 是参照包 modlist.html 的快照，仅在 CF API 不可用或 --no-cf 时使用并打 WARN。",
+      "_note": "logo 是从参照包 profileImage/beloong_logo.png 逐字节抽出的静态资产（113,068B，仓库里唯一允许存在的图片二进制）；构建时校验 sha256。",
       "logo": "tools/modpack/assets/beloong_logo.png",
-      "logo_sha256": "1a2e0111fb57ec0517d819084dd153d34739708a1cc41e3767aec76204d52749",
-      "modlist_fallback": "tools/modpack/assets/modlist_fallback.html"
+      "logo_sha256": "1a2e0111fb57ec0517d819084dd153d34739708a1cc41e3767aec76204d52749"
     },
-    "curseforge": {
-      "_note": "api_base 指向官方 API；离线 / 代理自测时用 --api-base 覆盖。api_key 只从环境变量读，绝不落盘。",
-      "api_base": "https://api.curseforge.com",
-      "api_key_env": "CURSEFORGE_API_KEY",
-      "fingerprint_batch": 128,
-      "timeout": 60,
-      "user_agent": "BeLoong-modpack-tools/1"
+    "packwiz": {
+      "_note": "packwiz 二进制随仓库提交（tools/modpack/bin/packwiz，Linux x64，12,288,184B），CI 不外链下载。detect 只用内置 CurseForge key，零用户 secret。cf_map.json 是种子映射库：参照包导入结果 + 与仓库 sha1 交叉核验，repo 演进后无需手工更新（漂移 jar 自动走 detect / overrides）。",
+      "bin": "tools/modpack/bin/packwiz",
+      "bin_sha256": "9e87d4d1594ce6fe5a22af6c404113e6b1487caaeba15e6a8499db30b68bd6f0",
+      "cf_map": "tools/modpack/cf_map.json",
+      "detect_timeout": 900
+    },
+    "metadata": {
+      "_note": "modlist.html 里 display/author/href 的兜底来源：先用 cf_map 同名条目，再查公开的 cfwidget.com（无 key）。失败不致命，href 留空并打 WARN。",
+      "cfwidget_base": "https://api.cfwidget.com",
+      "timeout": 20,
+      "user_agent": "BeLoong-modpack-tools/2"
     }
   },
   "expected_unpackaged": [
