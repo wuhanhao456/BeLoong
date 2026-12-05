@@ -232,23 +232,26 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
+          # Release 资产名走 ASCII：GitHub 会剥掉 CJK 文件名（实测『化龍』懒人包-1.4.zip 变成 -1.4.zip）。
+          ASSET="beloong-modpack-$VER.zip"
+          cp "$ZIP" "$ASSET"
           if [ "${{ github.event_name }}" = "push" ]; then
             TAG="${GITHUB_REF_NAME}"
           else
             TAG="beloong-$VER"
           fi
           if gh release view "$TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP" --repo "$RELEASES_REPO" --clobber
-            echo "已更新 release $TAG 的资产：$(basename "$ZIP")" >> "$GITHUB_STEP_SUMMARY"
+            gh release upload "$TAG" "$ASSET" --repo "$RELEASES_REPO" --clobber
+            echo "已更新 release $TAG 的资产：$ASSET" >> "$GITHUB_STEP_SUMMARY"
           else
             if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-              gh release create "$TAG" "$ZIP" --repo "$RELEASES_REPO" --verify-tag \
+              gh release create "$TAG" "$ASSET" --repo "$RELEASES_REPO" --verify-tag \
                 --title "『化龍』懒人包 $VER" \
                 --notes "CI 自动打包（commit ${GITHUB_SHA}）。"
             else
-              gh release create "$TAG" "$ZIP" --repo "$RELEASES_REPO" --target "$GITHUB_SHA" \
+              gh release create "$TAG" "$ASSET" --repo "$RELEASES_REPO" --target "$GITHUB_SHA" \
                 --title "『化龍』懒人包 $VER" \
                 --notes "CI 自动打包（commit ${GITHUB_SHA}）。"
             fi
-            echo "已创建 release $TAG 并上传 $(basename "$ZIP")" >> "$GITHUB_STEP_SUMMARY"
+            echo "已创建 release $TAG 并上传 $ASSET" >> "$GITHUB_STEP_SUMMARY"
           fi
