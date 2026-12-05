@@ -1,0 +1,285 @@
+name: modpack-import
+
+# 化龍『导入包』(CurseForge rootless zip) 自动构建 CI。
+#
+#   触发矩阵
+#   ┌ 事件                                       ┆ 构建 ┆ 产物去处
+#   ├ push main（paths 命中内容层/工具）          ┆ 是   ┆ workflow artifact（7 天）
+#   ├ workflow_dispatch                          ┆ 是   ┆ artifact；publish=true 时另发 release
+#   └ push tag beloong-import-*                  ┆ 是   ┆ artifact + 该 tag 的 release 资产
+#
+#   解析方案：packwiz 免 key（TOOL_VERSION=2）
+#   - 指纹解析在 tools/modpack/import_build.py 内部完成：cf_map.json（sha1 种子映射）
+#     + 随仓库提交的 tools/modpack/bin/packwiz（Linux x64，内置 CurseForge key）。
+#   - 本工作流不读取、也不需要任何用户 secret；未命中 CF 的 jar 自动进 overrides/mods/。
+#   - 与 .github/workflows/modpack-package.yml（懒人包线）相互独立，互不引用。
+
+on:
+  push:
+    branches: [main]
+    # 只让内容层 / 构建工具触发；文档、BeLoong.jar 等不打包。paths 不作用于 tag 推送。
+    paths:
+      - "tools/modpack/**"
+      - "mods/**"
+      - "config/**"
+      - "kubejs/**"
+      - "template/**"
+      - "hotai/**"
+      - "ldlib2/**"
+      - "options.txt"
+    tags:
+      - "beloong-import-*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（留空 = 从 CHANGELOG.md 解析最新已发布版本）"
+        required: false
+        default: ""
+      publish:
+        description: "创建/复用 tag beloong-import-<ver> 并把 zip 传 release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # tag / release 需要
+
+concurrency:
+  group: modpack-import-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # 导入包实测 ~232MB（参照包 231MB），远低于 Release 2 GiB 上限；保留警告惯例。
+  RELEASE_FILE_LIMIT: "2147483648"
+  WARN_LIMIT: "2093796556"   # 1.95 GiB
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # import_build.py 只用 git ls-tree / git archive / git cat-file 读 HEAD 树，
+          # 不遍历历史，浅克隆即可（本仓库 .git 达数 GB）。
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 工具自检（packwiz 二进制 / cf_map / 文件名规范化，不联网）
+        run: |
+          set -euo pipefail
+          chmod +x tools/modpack/bin/packwiz
+          python3 tools/modpack/import_build.py selftest --repo . 2>&1 | tee selftest.log
+
+      - name: 解析版本号
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re, subprocess
+          ver = ""
+          if os.environ.get("REF_TYPE") == "tag":
+              tag = os.environ["REF_NAME"]
+              if not tag.startswith("beloong-import-"):
+                  raise SystemExit(f"tag 不在 beloong-import-* 命名空间: {tag}")
+              ver = tag[len("beloong-import-"):]
+          elif (os.environ.get("INPUT_VERSION") or "").strip():
+              ver = os.environ["INPUT_VERSION"].strip()
+          if not ver:
+              text = subprocess.run(["git", "show", "HEAD:CHANGELOG.md"],
+                                     check=True, capture_output=True).stdout.decode("utf-8")
+              pat = re.compile(r"^## \[([^\]]+)\]", re.M)
+              for m in pat.finditer(text):
+                  t = m.group(1).strip()
+                  if t.lower() in {"unreleased"}:
+                      continue
+                  ver = t
+                  break
+          if not ver:
+              raise SystemExit("无法解析版本号：请填 workflow_dispatch 的 version，或检查 CHANGELOG.md")
+          if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]*", ver):
+              raise SystemExit(f"版本号不合法: {ver!r}")
+          print(f"version={ver}")
+          PY
+
+      - name: 构建导入包
+        id: build
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 tools/modpack/import_build.py build-import \
+            --repo . \
+            --version "$VER" \
+            --out "dist/『化龍』导入包-$VER.zip" \
+            --report dist/build.json 2>&1 | tee build.log
+          ZIP="dist/『化龍』导入包-$VER.zip"
+          test -f "$ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "size=$(stat -c%s "$ZIP")" >> "$GITHUB_OUTPUT"
+          {
+            echo ""
+            echo "## 化龍导入包构建（版本 $VER）"
+            echo "- 解析方案：**packwiz 免 key**（cf_map sha1 种子 + 随仓库 packwiz 二进制内置 key；无任何用户 secret）"
+          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY'
+          import json, os
+          b = json.load(open("dist/build.json", encoding="utf-8"))
+          size = b["size_bytes"]; gib = size / 1024 ** 3
+          cm = b["cf_map"]; pw = b["packwiz"]
+          lines = [
+              "",
+              "### 构建",
+              f"- 产物：`{os.path.basename(b['output'])}`  {size} B（{gib:.3f} GiB）",
+              f"- 条目 {b['entries']} / 文件 {b['files']} / 解压 {b['uncompressed_bytes']} B / {b['build_seconds']}s",
+              f"- 模式：**{b['mode']}**；files[] {b['files_entries']} 条"
+              f"（cf_map {cm['entries']} 条库，命中 mods {cm['mods_hits']} / shaderpacks {cm['shaderpacks_hits']}；"
+              f"packwiz detect {pw['hits']}/{pw['candidates']} 命中，追加 {pw['appended']}）",
+              f"- overrides 内容层 {b['override_files']}，overrides/mods {b['mods']['overrides_mods']}，剔除垃圾 {b['skipped_junk']}",
+              f"- modlist 元数据来源：cf_map {b['metadata']['cf_map']} / cfwidget {b['metadata']['cfwidget']} / 兜底 {b['metadata']['fallback']}",
+          ]
+          if b["warnings"]:
+              lines.append(f"- WARN {len(b['warnings'])} 条：" + "；".join(b["warnings"][:5]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          if size > int(os.environ["RELEASE_FILE_LIMIT"]):
+              raise SystemExit(f"产出 {size} B 超过 Release 单文件 2 GiB 上限")
+          if size > int(os.environ["WARN_LIMIT"]):
+              print("::warning::产出 >1.95 GiB，逼近 Release 2 GiB 上限")
+          PY
+          df -h . >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: 自检（结构 / 垃圾 / mods 归属 / sha256 抽样）
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 tools/modpack/import_build.py verify-import \
+            --self-check \
+            --output "dist/『化龍』导入包-$VER.zip" \
+            --repo . \
+            --report dist/verify-selfcheck.json 2>&1 | tee -a build.log
+          python3 - <<'PY'
+          import json, os
+          r = json.load(open("dist/verify-selfcheck.json", encoding="utf-8"))
+          mi = r["checks"]["manifest"]["info"]
+          ov = r["checks"]["overrides"]
+          md = ov["mods"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(
+                  "\n### 自检\n"
+                  f"- 结论：**{r['verdict']}**（exit {r['exit_code']}，{r['verify_seconds']}s）\n"
+                  f"- manifest：v{mi['version']} mc={mi['mc_version']} loader={mi['loader_id']} files={mi['files_count']}\n"
+                  f"- overrides：{ov['output_files']} 文件；垃圾 {ov['junk_found']}；结构缺失 {len(ov['missing_dirs'])}；无法归属 {ov['unattributed']}\n"
+                  f"- 内容层 vs 仓库：相同 {ov['content_vs_repo']['identical']} / 改大小 {ov['content_vs_repo']['size_changed']} "
+                  f"/ 仅仓库 {ov['content_vs_repo']['repo_only']}\n"
+                  f"- mods：产出 {md['output_mods']} / 仓库 tracked {md['tracked_mods']} / 无法归属 {len(md['unowned'])}\n"
+                  f"- sha256 抽样 {ov['sha256_sample']}，不一致 {ov['sha256_mismatch']}\n"
+              )
+              for w in r.get("warnings") or []:
+                  fh.write(f"- WARN：{w}\n")
+          if r["exit_code"] != 0:
+              raise SystemExit(f"verify-import 未通过：{r['problems']}")
+          PY
+
+      - name: 上传 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: beloong-import-${{ steps.ver.outputs.version }}
+          path: |
+            dist/『化龍』导入包-*.zip
+            dist/build.json
+            dist/verify-selfcheck.json
+            build.log
+            selftest.log
+          retention-days: 7
+          compression-level: 0   # zip 已压缩，避免二次压缩
+          if-no-files-found: error
+
+      - name: 失败现场（产物顶层清单 50 行）
+        if: failure()
+        run: |
+          set -uo pipefail
+          {
+            echo ""
+            echo "### 失败现场"
+            echo '```'
+            ls -la dist 2>/dev/null | head -50 || echo "(dist 不存在)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          ZIP="$(ls dist/*.zip 2>/dev/null | head -1 || true)"
+          if [ -n "$ZIP" ]; then
+            {
+              echo "产物 \`$(basename "$ZIP")\` 顶层清单（前 50 行）："
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            python3 - "$ZIP" <<'PY' >> "$GITHUB_STEP_SUMMARY" || echo "(zip 无法读取)" >> "$GITHUB_STEP_SUMMARY"
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              for name in zf.namelist()[:50]:
+                  print(name)
+          PY
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          tail -80 build.log 2>/dev/null >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: 失败日志 artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: import-failure-logs-${{ github.run_id }}
+          path: |
+            build.log
+            selftest.log
+            dist/*.json
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: 发布到 Release
+        if: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ZIP="dist/『化龍』导入包-$VER.zip"
+          SIZE=$(stat -c%s "$ZIP")
+          if [ "$SIZE" -gt "$RELEASE_FILE_LIMIT" ]; then
+            {
+              echo ""
+              echo "### 发布跳过：超过 2 GiB"
+              echo "产物 ${SIZE} B 超过 GitHub Release 单文件上限，本 run 仅保留 workflow artifact。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # Release 资产名走 ASCII：GitHub 会剥掉 CJK 文件名。
+          ASSET="beloong-import-pack-$VER.zip"
+          cp "$ZIP" "$ASSET"
+          if [ "$REF_TYPE" = "tag" ]; then TAG="$REF_NAME"; else TAG="beloong-import-$VER"; fi
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber
+            echo "- 已更新 release \`$TAG\` 的资产：\`$ASSET\`（${SIZE} B）" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              gh release create "$TAG" "$ASSET" --repo "$REPO" --verify-tag \
+                --title "『化龍』导入包 $VER" \
+                --notes "CI 自动构建（commit ${GITHUB_SHA}）。导入包为 CurseForge manifest 格式，PCL2 可直接导入。"
+            else
+              gh release create "$TAG" "$ASSET" --repo "$REPO" --target "$GITHUB_SHA" \
+                --title "『化龍』导入包 $VER" \
+                --notes "CI 自动构建（commit ${GITHUB_SHA}）。导入包为 CurseForge manifest 格式，PCL2 可直接导入。"
+            fi
+            echo "- 已创建 release \`$TAG\` 并上传 \`$ASSET\`（${SIZE} B）" >> "$GITHUB_STEP_SUMMARY"
+          fi
