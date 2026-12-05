@@ -12,6 +12,7 @@ manifestType=minecraftModpack → CurseForge type 0；PCL 解包后把 overrides
 实例目录，files 按 projectID/fileID 下载）：
 
     manifest.json                      CF 清单（name/version/minecraft/files/…）
+    <zip名>.buildinfo.json             构建 sidecar（zip 旁，不进 zip）：覆盖率自检用
     modlist.html                       人类可读模组清单（CF 项目链接）
     profileImage/beloong_logo.png      包图标（静态资产，逐字节固定）
     overrides/…                        白名单内容层（config/kubejs/template/hotai/ldlib2/options.txt）
@@ -66,7 +67,7 @@ import zipfile
 from fnmatch import fnmatch
 from pathlib import Path
 
-TOOL_VERSION = 2
+TOOL_VERSION = 3
 CHUNK = 1 << 20
 VER_RE = re.compile(r"[0-9A-Za-z][0-9A-Za-z._+-]*")
 
@@ -276,6 +277,17 @@ def is_removed_jar(name: str, exclude_prefixes: tuple[str, ...] = ()) -> bool:
 
 
 DISABLED_SUFFIX = ".disabled"
+
+
+def mod_entry_key(path: str) -> str:
+    """mods/ 文件的覆盖率比较键：canonical 名 + disabled 标记。
+
+    overrides 侧与仓库侧都用同一函数，保证「同名 .jar / .jar.disabled」不会被混为一谈。
+    """
+    base = Path(path).name
+    disabled = base.endswith(DISABLED_SUFFIX)
+    canon = canonical_jar_name(base)
+    return canon + ("|disabled" if disabled else "|jar")
 
 
 # ---------------------------------------------------------------------------
@@ -804,6 +816,7 @@ def cmd_build_import(args, imp: ImportRules) -> int:
             seen_pairs.add(pair)
             ordered.append({"projectID": pair[0], "fileID": pair[1],
                             "target": h["target"], "source": "cf_map",
+                            "how": h.get("how") or "cf_map",
                             "entry": e, "jar": h["jar"]})
         detect_appended = 0
         for p in unresolved:
@@ -891,6 +904,32 @@ def cmd_build_import(args, imp: ImportRules) -> int:
             stage, out_zip, int(imp.cfg.get("compresslevel", 6)))
         size = out_zip.stat().st_size
         elapsed = time.time() - t0
+
+        # ---- ⑧ 构建 sidecar（zip 旁，不进 zip）：让 self-check 能强制「仓库 mods →
+        #         包」的覆盖率（tracked mod 既不进 files[] 也不进 overrides/mods 时一旦
+        #         静默漏掉，sidecar 三验会抓住） ----
+        buildinfo = {
+            "tool_version": TOOL_VERSION,
+            "mc_version": imp.mc_version,
+            "loader_id": imp.loader_id,
+            "version": ver,
+            "files": [
+                {
+                    "jar": rec["jar"],
+                    "canonical": (canonical_jar_name(Path(rec["jar"]).name, exclude_prefixes)
+                                  if rec["jar"] else None),
+                    "project_id": rec["projectID"],
+                    "file_id": rec["fileID"],
+                    "how": "static" if rec["jar"] is None else (rec.get("how") or rec["source"]),
+                }
+                for rec in ordered
+            ],
+            "overrides_mods": sorted(overrides_mods),
+            "excluded": sorted(excluded_jar),
+        }
+        buildinfo_path = out_zip.with_name(out_zip.name + ".buildinfo.json")
+        buildinfo_path.write_text(
+            json.dumps(buildinfo, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         if meta.stats["fallback"]:
             warnings.append(f"modlist 元数据缺失 {meta.stats['fallback']} 个项目（href 留空）: "
                             + ", ".join(str(x) for x in meta.stats["failed"][:10]))
@@ -905,6 +944,7 @@ def cmd_build_import(args, imp: ImportRules) -> int:
             "uncompressed_bytes": nbytes,
             "build_seconds": round(elapsed, 1),
             "manifest_sha256": sha256_file(stage / "manifest.json"),
+            "buildinfo": str(buildinfo_path),
             "files_entries": len(files_entries),
             "modlist_items": len(modlist_items),
             "cf_map": {
@@ -947,6 +987,9 @@ def cmd_build_import(args, imp: ImportRules) -> int:
             f"packwiz 未命中 {len(unresolved_set)}")
         log(f"  modlist: {len(modlist_items)} 项（元数据 cf_map {meta.stats['cf_map']} / "
             f"cfwidget {meta.stats['cfwidget']} / 兜底 {meta.stats['fallback']}）")
+        log(f"  sidecar: {buildinfo_path.name}"
+            f"（files {len(buildinfo['files'])} / overrides_mods {len(buildinfo['overrides_mods'])}"
+            f" / excluded {len(buildinfo['excluded'])}）")
         for w in warnings:
             log("  WARN: " + w)
         if args.report:
@@ -1104,6 +1147,89 @@ def _check_manifest(out_m: dict, ref_m: dict | None, imp: ImportRules,
     return {"problems": problems, "info": info}
 
 
+def _check_buildinfo(outp: Path, args, out_manifest: dict, out_mods: dict,
+                     mods_tracked: dict, require: bool) -> tuple[list[str], dict]:
+    """校验 build-import 产出的 sidecar（<zip名>.buildinfo.json）。
+
+    三验：
+      ① 仓库 tracked mods（含 .disabled）必须全部被 sidecar 覆盖
+        （files[].jar ∪ overrides_mods ∪ excluded）——抓「包里少一个 mod」；
+      ② sidecar.files 的 (project_id, file_id) 集合 == manifest.files 集合；
+      ③ sidecar.overrides_mods == 包内 overrides/mods 文件名集合。
+    require=True（--self-check）：sidecar 缺失即 FAIL；require=False（--reference）：缺失跳过。
+    """
+    problems: list[str] = []
+    info: dict = {}
+    bi_path = (Path(args.buildinfo) if getattr(args, "buildinfo", None)
+               else outp.with_name(outp.name + ".buildinfo.json"))
+    info["path"] = str(bi_path)
+    if not bi_path.is_file():
+        info["present"] = False
+        if require:
+            problems.append(f"缺少构建 sidecar（{bi_path.name}）：self-check 需要它在 zip 旁")
+        return problems, info
+    info["present"] = True
+    try:
+        bi = json.loads(bi_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        problems.append(f"sidecar 不是合法 JSON（{bi_path.name}）: {exc}")
+        return problems, info
+    if not isinstance(bi, dict):
+        problems.append(f"sidecar 顶层不是 JSON 对象（{bi_path.name}）")
+        return problems, info
+
+    bi_files = [f for f in (bi.get("files") or []) if isinstance(f, dict)]
+    bi_mods_raw = [str(p) for p in (bi.get("overrides_mods") or [])]
+    bi_excluded_raw = [str(p) for p in (bi.get("excluded") or [])]
+
+    # ① tracked mods → 包 的覆盖率
+    covered = {mod_entry_key(f["jar"]) for f in bi_files if f.get("jar")}
+    covered |= {mod_entry_key(p) for p in bi_mods_raw}
+    covered |= {mod_entry_key(p) for p in bi_excluded_raw}
+    tracked_keys = {mod_entry_key(p): p for p in mods_tracked}
+    missing = sorted(tracked_keys[k] for k in set(tracked_keys) - covered)
+    info["tracked_mods"] = len(tracked_keys)
+    info["covered_mods"] = len(set(tracked_keys) & covered)
+    info["missing_mods"] = missing[:10]
+    if missing:
+        problems.append(f"sidecar 覆盖率不足：仓库 tracked mods 有 {len(missing)} 个既不在 "
+                        f"files[] 也不在 overrides/mods/ 也不在 excluded: "
+                        + ", ".join(Path(m).name for m in missing[:10]))
+
+    # ② sidecar.files (project_id,file_id) == manifest.files
+    bi_pairs = {(int(f["project_id"]), int(f["file_id"])) for f in bi_files
+                if f.get("project_id") is not None and f.get("file_id") is not None}
+    man_pairs = {(int(f["projectID"]), int(f["fileID"]))
+                 for f in (out_manifest.get("files") or []) if isinstance(f, dict)}
+    info["files_pairs"] = len(bi_pairs)
+    info["manifest_pairs"] = len(man_pairs)
+    info["files_pairs_only_sidecar"] = sorted(bi_pairs - man_pairs)[:10]
+    info["files_pairs_only_manifest"] = sorted(man_pairs - bi_pairs)[:10]
+    if bi_pairs != man_pairs:
+        problems.append(f"sidecar.files 与 manifest.files 的 (project_id,file_id) 集合不一致："
+                        f"仅 sidecar {len(bi_pairs - man_pairs)} 条 / 仅 manifest "
+                        f"{len(man_pairs - bi_pairs)} 条")
+
+    # ③ sidecar.overrides_mods == 包内 overrides/mods 文件名集合
+    bi_mods = {Path(p).name for p in bi_mods_raw}
+    pkg_mods = set(out_mods)
+    info["overrides_mods"] = len(bi_mods)
+    info["package_mods"] = len(pkg_mods)
+    info["mods_only_sidecar"] = sorted(bi_mods - pkg_mods)[:10]
+    info["mods_only_package"] = sorted(pkg_mods - bi_mods)[:10]
+    if bi_mods != pkg_mods:
+        problems.append(f"sidecar.overrides_mods 与包内 overrides/mods 不一致："
+                        f"仅 sidecar {len(bi_mods - pkg_mods)} 项 / 仅包内 "
+                        f"{len(pkg_mods - bi_mods)} 项")
+
+    # 版本口径（sidecar 与 manifest 必须来自同一次构建）
+    bi_ver = bi.get("version")
+    if bi_ver is not None and bi_ver != out_manifest.get("version"):
+        problems.append(f"sidecar.version={bi_ver!r} 与 manifest.version="
+                        f"{out_manifest.get('version')!r} 不一致（sidecar 过期？）")
+    return problems, info
+
+
 def cmd_verify_import(args, imp: ImportRules) -> int:
     t0 = time.time()
     outp = Path(args.output).resolve()
@@ -1180,12 +1306,15 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
         problems.append(f"结构缺失（白名单目录在参照包有、产出包无）: {missing_dirs}")
 
     # 产出里的每个 overrides 文件必须可归属：参照包 or 仓库 tracked 白名单
+    # shaderpacks/ 也属可归属：builder 把未命中 cf_map 的光影回退进 overrides/shaderpacks/
     unattributed = []
     for p in out_ov:
         if p in ref_ov:
             continue
         repo_path = p  # overrides 内路径与仓库相对路径同构（白名单即仓库路径）
         if repo_path in tracked and override_rel(imp, repo_path):
+            continue
+        if repo_path in tracked and repo_path.startswith("shaderpacks/"):
             continue
         if repo_path.startswith(mods_prefix) and repo_path[len(mods_prefix):] in mods_tracked:
             continue
@@ -1217,17 +1346,25 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
             problems.append(f"仓库白名单文件未进包 {len(content_diff['repo_only'])} 项: "
                             + ", ".join(content_diff["repo_only"][:10]))
 
-    # ---------- ③ 同名同大小抽样 sha256（流式比对，内存只占单文件） ----------
-    sample_n = int(args.sha_sample or imp.cfg.get("sha256_sample", 200))
-    candidates = [p for p, s in out_ov.items() if p in ref_ov and ref_ov[p] == s and p in tracked]
-    if not candidates:  # 自检模式：与仓库同大小文件比对
-        candidates = [p for p, s in out_ov.items() if p in tracked and tracked[p] == s]
-    random.seed(20240808)
-    sample = sorted(random.sample(candidates, min(sample_n, len(candidates))))
+    # ---------- ③ sha256 内容比对（流式，内存只占单文件） ----------
+    # self-check（无参照包）：对 overrides 全量 sha256 对拍仓库——不按大小过滤、不抽样，
+    #   这样「大小被改」的文件（例如被截断一字节的 config）一定会被哈希抓出；
+    #   大小差异仍以 content_vs_repo.size_changed 作为 info 指标展示。
+    # --reference：维持原口径（同名同大小抽样 200，版本漂移导致的内容差异不判 fail）。
+    sha_mode = "self-check-full"
+    if refp:
+        sha_mode = "reference-sample"
+        sample_n = int(args.sha_sample or imp.cfg.get("sha256_sample", 200))
+        candidates = [p for p, s in out_ov.items()
+                      if p in ref_ov and ref_ov[p] == s and p in tracked]
+        random.seed(20240808)
+        sample = sorted(random.sample(candidates, min(sample_n, len(candidates))))
+    else:
+        sample = sorted(p for p in out_ov if p in tracked)
     sha_mismatch = _sha_compare(outp, imp.cfg["overrides_dir"].rstrip("/") + "/", sample,
                                repo, ref)
     if sha_mismatch:
-        problems.append(f"sha256 抽样不一致 {len(sha_mismatch)} 项: "
+        problems.append(f"sha256 {sha_mode} 不一致 {len(sha_mismatch)} 项: "
                         + ", ".join(sha_mismatch[:10]))
 
     # ---------- ④ overrides/mods 归属 ----------
@@ -1241,6 +1378,12 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
     if ref_only_mods:
         warnings.append(f"参照包 mods 里仓库已无（1.4→main 演进/CF 化）: "
                         + ", ".join(ref_only_mods[:10]))
+
+    # ---------- ⑤ sidecar（构建 meta）三验：覆盖率 / files 对拍 / overrides_mods 对拍 ----------
+    bi_problems, bi_info = _check_buildinfo(
+        outp, args, out_manifest, out_mods, mods_tracked, require=(refp is None))
+    problems.extend("buildinfo: " + p for p in bi_problems)
+    report["checks"]["buildinfo"] = {"problems": bi_problems, "info": bi_info}
 
     # modlist.html 差异（内容层：模式相关，不判 fail）
     modlist_info = {}
@@ -1301,6 +1444,7 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
                 "ref_only_sample": content_diff["ref_only"][:10],
             },
             "sha256_sample": len(sample),
+            "sha256_mode": sha_mode,
             "sha256_mismatch": len(sha_mismatch),
             "mods": {
                 "output_mods": len(out_mods),
@@ -1329,7 +1473,16 @@ def cmd_verify_import(args, imp: ImportRules) -> int:
     cv = ov["content_vs_repo"]
     log(f"  内容层 vs 仓库: 相同 {cv['identical']} / 改大小 {cv['size_changed']} / "
         f"仅参照 {cv['ref_only']} / 仅仓库 {cv['repo_only']}")
-    log(f"  sha256 抽样 {ov['sha256_sample']} 不一致 {ov['sha256_mismatch']}")
+    log(f"  sha256 {ov['sha256_mode']}: 比对 {ov['sha256_sample']} 不一致 "
+        f"{ov['sha256_mismatch']}")
+    bi = report["checks"]["buildinfo"]["info"]
+    if bi.get("present"):
+        log(f"  sidecar: {Path(bi['path']).name}  tracked mods {bi.get('tracked_mods')} "
+            f"覆盖 {bi.get('covered_mods')} / files {bi.get('files_pairs')} vs manifest "
+            f"{bi.get('manifest_pairs')} / overrides_mods {bi.get('overrides_mods')} vs "
+            f"包内 {bi.get('package_mods')}")
+    else:
+        log(f"  sidecar: 缺失（{Path(bi['path']).name}）")
     md = ov["mods"]
     log(f"  mods: 产出 {md['output_mods']} / 参照 {md['reference_mods']} / "
         f"仓库 tracked {md['tracked_mods']} / files {md['files_entries']} / "
@@ -1367,6 +1520,121 @@ SELFTEST_NAME_CASES = (
     ("CrystcursedDragon-DragonSurvival-1.2.1.jar", "CrystcursedDragon-DragonSurvival-1.2.1.jar"),
     ("【前置】【通用】Some-Mod-1.0.jar", "Some-Mod-1.0.jar"),
 )
+
+
+SCENARIO_CFG = "config/probe.cfg"
+SCENARIO_DISABLED_MOD = "mods/[DLC] selftest-optional-2.0.jar.disabled"
+SCENARIO_SHADER = "shaderpacks/selftest-shader-v1.zip"
+SCENARIO_SHADER_IN_ZIP = "overrides/shaderpacks/selftest-shader-v1.zip"
+
+
+def _scenario_expect(cond, msg: str) -> None:
+    if not cond:
+        raise SystemExit("selftest 场景失败: " + msg)
+
+
+def _scenario_commit(repo: Path, msg: str) -> None:
+    ident = ("-c", "user.email=selftest@example.invalid", "-c", "user.name=selftest")
+    git(repo, *ident, "add", "-A")
+    git(repo, *ident, "commit", "-q", "-m", msg)
+
+
+def _make_scenario_repo(root: Path, logo_src: Path) -> Path:
+    """临时 git 仓库：3 个 mod（普通 / .disabled / 记得删）+ 1 光影 + config。"""
+    repo = root / "repo"
+    for d in ("config", "mods", "shaderpacks", "tools/modpack/assets"):
+        (repo / d).mkdir(parents=True, exist_ok=True)
+    shutil.copy2(logo_src, repo / "tools/modpack/assets/beloong_logo.png")
+    (repo / SCENARIO_CFG).write_text("probe=1\nkey=value\n", encoding="utf-8")
+    (repo / "config" / "probe.properties").write_text("a=b\n", encoding="utf-8")
+    (repo / "options.txt").write_text("lang:zh_cn\n", encoding="utf-8")
+    (repo / "mods" / "selftest-private-1.0.jar").write_bytes(b"PK\x03\x04selftest-jar")
+    (repo / SCENARIO_DISABLED_MOD).write_bytes(b"PK\x03\x04selftest-disabled")
+    (repo / "mods" / "记得删 selftest-removed-9.9.jar").write_bytes(b"PK\x03\x04selftest-removed")
+    (repo / SCENARIO_SHADER).write_bytes(b"PK\x03\x04selftest-shader")
+    (repo / "CHANGELOG.md").write_text("# 更新日志\n\n## [9.9]\n- 自测场景\n", encoding="utf-8")
+    (repo / "README.md").write_text("# selftest\n", encoding="utf-8")
+    git(repo, "init", "-q")
+    _scenario_commit(repo, "selftest scenario")
+    return repo
+
+
+def _scenario_build(imp: ImportRules, repo: Path, out: Path, ver: str,
+                    cfmap_path: Path, pw_bin: Path) -> Path:
+    args = argparse.Namespace(repo=str(repo), ref="HEAD", out=str(out), version=ver,
+                              cf_map=str(cfmap_path), packwiz=str(pw_bin),
+                              no_detect=True, report=None)
+    rc = cmd_build_import(args, imp)
+    _scenario_expect(rc == 0, f"build-import 返回 {rc}")
+    zips = sorted(out.glob("*.zip"))
+    _scenario_expect(len(zips) == 1, f"{out} 下 zip 数 {len(zips)} != 1")
+    return zips[0]
+
+
+def _scenario_verify(imp: ImportRules, repo: Path, out_zip: Path,
+                     report_path: Path) -> tuple[int, dict]:
+    args = argparse.Namespace(repo=str(repo), ref="HEAD", output=str(out_zip),
+                              reference=None, self_check=True, sha_sample=None,
+                              buildinfo=None, report=str(report_path))
+    rc = cmd_verify_import(args, imp)
+    rep = json.loads(report_path.read_text(encoding="utf-8"))
+    return rc, rep
+
+
+def _selftest_scenarios(real_repo: Path, imp: ImportRules,
+                        cfmap_path: Path, pw_bin: Path) -> None:
+    """端到端场景（临时仓库，不联网）：F6 正向 + F3/F4 两条负向。
+
+    ① 截断 tracked config → --self-check 全量哈希必须 FAIL（F4）；
+    ② 包里缺一个 mod → sidecar 覆盖/对拍必须 FAIL（F3）；
+    ③ 未命中 cf_map 的光影回退 overrides/ → build + self-check PASS（F6 不误杀）。
+    """
+    root = Path(tempfile.mkdtemp(prefix="beloong-selftest-"))
+    try:
+        logo_src = real_repo / imp.assets()["logo"]
+        srepo = _make_scenario_repo(root, logo_src)
+
+        zp = _scenario_build(imp, srepo, root / "d1", "9.9", cfmap_path, pw_bin)
+        side = zp.with_name(zp.name + ".buildinfo.json")
+        _scenario_expect(side.is_file(), "build 未产出 sidecar（<zip>.buildinfo.json）")
+        bi = json.loads(side.read_text(encoding="utf-8"))
+        with zipfile.ZipFile(zp) as zf:
+            names = set(zf.namelist())
+        _scenario_expect(SCENARIO_SHADER_IN_ZIP in names,
+                         f"未命中光影未回退到 {SCENARIO_SHADER_IN_ZIP}")
+        _scenario_expect(len(bi.get("excluded") or []) == 1,
+                         f"sidecar.excluded 应为 1 个（记得删），实际 {bi.get('excluded')}")
+        _scenario_expect(len(bi.get("overrides_mods") or []) == 2,
+                         f"sidecar.overrides_mods 应为 2 个，实际 {bi.get('overrides_mods')}")
+        rc, rep = _scenario_verify(imp, srepo, zp, root / "r1.json")
+        _scenario_expect(rc == 0, "光影回退场景 self-check 应 PASS，"
+                                  f"实际 rc={rc} problems={rep['problems'][:3]}")
+
+        # ② 包里缺一个 mod（删 overrides/mods 里的 disabled jar）→ FAIL
+        z2 = root / "d2" / zp.name
+        z2.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zp) as zin, zipfile.ZipFile(z2, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                if item.filename == "overrides/" + SCENARIO_DISABLED_MOD:
+                    continue
+                zout.writestr(item, zin.read(item.filename))
+        (z2.with_name(z2.name + ".buildinfo.json")).write_text(
+            json.dumps(bi, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        rc, rep = _scenario_verify(imp, srepo, z2, root / "r2.json")
+        _scenario_expect(rc != 0, "缺 mod 场景应 FAIL，实际 PASS")
+        _scenario_expect(any("覆盖率" in p or "overrides_mods" in p for p in rep["problems"]),
+                         f"缺 mod 失败原因不含 sidecar 三验: {rep['problems'][:3]}")
+
+        # ① 截断 tracked config（大小变、内容变）→ 全量 sha256 必须抓住
+        (srepo / SCENARIO_CFG).write_text("probe=1\n", encoding="utf-8")
+        _scenario_commit(srepo, "truncate config")
+        rc, rep = _scenario_verify(imp, srepo, zp, root / "r3.json")
+        _scenario_expect(rc != 0, "截断 config 场景应 FAIL，实际 PASS")
+        _scenario_expect(any(p.startswith("sha256") for p in rep["problems"]),
+                         f"截断 config 失败原因不含 sha256: {rep['problems'][:3]}")
+        log("scenarios: 光影回退 PASS / 缺 mod FAIL / 截断 config FAIL —— 3 例符合预期")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def cmd_selftest(args, imp: ImportRules) -> int:
@@ -1411,6 +1679,8 @@ def cmd_selftest(args, imp: ImportRules) -> int:
     if expect_sha and got_sha != expect_sha:
         raise SystemExit(f"packwiz 二进制 sha256 不符: {got_sha} 期望 {expect_sha}")
     log(f"packwiz: {pw_bin}  sha256 {got_sha}")
+    log("场景测试（临时仓库，不联网）…")
+    _selftest_scenarios(repo, imp, Path(cfmap_path), Path(pw_bin))
     log("selftest PASS")
     return 0
 
@@ -1441,8 +1711,11 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument("--repo", default=".", help="仓库路径")
     v.add_argument("--ref", default="HEAD", help="git ref（默认 HEAD）")
     v.add_argument("--self-check", action="store_true",
-                   help="无参照包时：垃圾=0 / overrides 与仓库白名单对拍 / 抽样 sha256")
-    v.add_argument("--sha-sample", type=int, default=None, help="sha256 抽样数（默认 200）")
+                   help="无参照包时：垃圾=0 / overrides 全量 sha256 对拍仓库 / sidecar 三验")
+    v.add_argument("--sha-sample", type=int, default=None,
+                   help="sha256 抽样数（仅 --reference 模式，默认 200；--self-check 全量比对）")
+    v.add_argument("--buildinfo", default=None,
+                   help="构建 sidecar 路径（默认 <zip>.buildinfo.json）")
     v.add_argument("--report", default=None, help="报告 JSON 路径")
     v.set_defaults(func=cmd_verify_import)
 

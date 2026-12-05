@@ -55,6 +55,8 @@ PCL2-CE 判定导入包类型的源码在 `PCL.Launcher.Core/Modpack/Core.cs::_D
     ├── config/ kubejs/ template/ hotai/ ldlib2/ options.txt
     ├── mods/              # 私有 mod、*.disabled、packwiz 未命中 jar
     └── shaderpacks/       # 仅在未命中 cf_map 时出现（当前 0 个）
+
+『化龍』导入包-<ver>.zip.buildinfo.json   # 构建 sidecar（zip 旁，不进 zip；见 §9.1）
 ```
 
 1.4 实测（本版工具，`--version 1.4`）：
@@ -62,7 +64,7 @@ PCL2-CE 判定导入包类型的源码在 `PCL.Launcher.Core/Modpack/Core.cs::_D
 | 项 | 数量 |
 | --- | --- |
 | zip 条目 / 文件 | 3,793 / 2,802 |
-| 体积 / 耗时 | 232.26 MB / 22.0 s |
+| 体积 / 耗时 | 232.26 MB / 23.7 s |
 | `files[]` | **228** = 213（cf_map）+ 15（packwiz detect） |
 | `overrides/` 总文件 | 2,799 = 2,788（内容层）+ 11（`overrides/mods`） |
 | `modlist.html` li | 228 |
@@ -85,13 +87,13 @@ python3 tools/modpack/import_build.py selftest
 python3 tools/modpack/import_build.py build-import \
     --repo . --ref HEAD --version 1.4 --out dist/
 
-# 3) 对拍参照包（结构 / 垃圾 / 归属 / sha256 抽样）
+# 3) 对拍参照包（结构 / 垃圾 / 归属 / sha256 抽样 200）
 python3 tools/modpack/import_build.py verify-import \
     --output "dist/『化龍』导入包-1.4.zip" \
     --reference /path/to/import14.zip \
     --repo . --ref HEAD --report verify.json
 
-# 4) 无参照包时自检：产出 vs 仓库
+# 4) 无参照包时自检（CI 用）：overrides 全量 sha256 对拍仓库 + sidecar 三验
 python3 tools/modpack/import_build.py verify-import \
     --output "dist/『化龍』导入包-1.4.zip" --repo . --ref HEAD --self-check
 ```
@@ -107,7 +109,8 @@ python3 tools/modpack/import_build.py verify-import \
 | `--packwiz <path>` | 覆盖 packwiz 二进制路径（默认 `tools/modpack/bin/packwiz`） |
 | `--no-detect` | 跳过 packwiz detect（离线 / 纯 cf_map 匹配），未命中 jar 全进 `overrides/mods/` 并打 WARN |
 | `--report <json>` | 构建 summary / verify 结果的机器可读报告 |
-| `--sha-sample <n>` | verify 抽样哈希条数，默认取 `import_rules.json` 的 `sha256_sample`（200） |
+| `--buildinfo <path>` | verify 读取的 sidecar 路径（默认 `<zip>.buildinfo.json`，与 zip 同目录） |
+| `--sha-sample <n>` | **仅 `--reference` 模式**的抽样哈希条数，默认取 `import_rules.json` 的 `sha256_sample`（200）；`--self-check` 永远全量比对 |
 
 退出码：`0` = PASS，`2` = FAIL（结构 / 垃圾 / 哈希 / 归属任一项不合格）。
 
@@ -223,13 +226,15 @@ jar 自动交给 packwiz detect 重新解析（新 file id 追加进 `files[]`�
 
 | 项 | 值 |
 | --- | --- |
-| 路径 | `tools/modpack/bin/packwiz`（随仓库提交，chmod +x） |
+| 路径 | `tools/modpack/bin/packwiz`（随仓库提交，git index 模式 **100755**，全新 checkout 直接可执行） |
 | 平台 | Linux x86-64，12,288,184 B |
 | sha256 | `9e87d4d1594ce6fe5a22af6c404113e6b1487caaeba15e6a8499db30b68bd6f0` |
 | 来源 | GitHub Actions artifact 11862823634（run 38494029406） |
 
 构建时校验 sha256，不一致只 WARN（防止二进制被无声替换）；缺失或不可执行则直接报错
-退出。CI **不外链下载**该二进制。`selftest` 会打印其实际 sha256，便于人工比对。
+退出。CI **不外链下载**该二进制，也**不需要额外的 chmod 步骤**——可执行位随 git 提交
+（`git ls-files -s tools/modpack/bin/packwiz` 显示 `100755`）。`selftest` 会打印其实际
+sha256，便于人工比对。
 
 ---
 
@@ -274,12 +279,47 @@ jar 自动交给 packwiz detect 重新解析（新 file id 追加进 `files[]`�
 | ② | `files` 唯一性 | `files` 出现重复 `(projectID, fileID)` = **FAIL** |
 | ③ | files 与 modlist 一致 | **`files[]` 条数 != `modlist.html` li 条数** = **FAIL** |
 | ④ | overrides 对拍 | 垃圾出现在产物 = **FAIL**（必须 0）；`overrides/` 下出现参照没有的顶层结构 = **FAIL**（必须 0）；其余内容层差异按 相同 / 改大小 / 仅参照 / 仅仓库 归类（main 演进导致，不判 fail） |
-| ⑤ | 抽样哈希 | 产物与参照中**同名同大小**的 overrides 文件随机抽 200 个比 sha256，任一不一致 = **FAIL** |
-| ⑥ | mods 归属 | `overrides/mods/` 里既不在 `files[]` 命中集合、也不在仓库 `mods/` 的文件 = **FAIL**（结构差异） |
+| ⑤ | 哈希 | `--reference`：产物与参照中**同名同大小**的 overrides 文件随机抽 200 个比 sha256，任一不一致 = **FAIL**；`--self-check`：`overrides/` 与仓库 tracked 文件**全量**逐文件比 sha256（不按大小过滤、不抽样），任一不一致 = **FAIL** |
+| ⑥ | mods 归属 | `overrides/mods/` 里既不在 `files[]` 命中集合、也不在仓库 `mods/` 的文件 = **FAIL**（结构差异）；归属白名单另含「仓库 tracked 且 `shaderpacks/` 开头」的路径（builder 把未命中 cf_map 的光影回退进 `overrides/shaderpacks/`，属合法产物） |
+| ⑦ | sidecar 三验 | 见 §9.1。`--self-check` 下 sidecar 缺失或任一验不过 = **FAIL**；`--reference` 下 sidecar 缺失跳过（不改变旧行为） |
 
-`--self-check`（CI 无参照包）：不做参照侧比对，改为——垃圾 = 0、`overrides/` 与仓库
-白名单逐条对拍（多/少/改大小）、`files` + `overrides/mods` 覆盖仓库 `mods/` 全部文件
-且无交集、抽样 200 哈希与仓库一致。
+`--self-check`（CI 无参照包）保证清单：
+
+1. 垃圾 = 0；
+2. `overrides/` 与仓库白名单逐条对拍（多 / 少 / 改大小），`size_changed` 仅作指标不判 fail；
+3. `overrides/` 与仓库 tracked 文件**全量** sha256 比对（`sha256 self-check-full`）——
+   一个字节被改的文件必然被抓出，不再依赖「同名同大小」抽样；
+4. `files[]` + `overrides/mods/` 覆盖仓库 `mods/` 全部文件且无交集；
+5. sidecar 三验（§9.1）通过。
+
+### 9.1 构建 sidecar（`<zip名>.buildinfo.json`）
+
+`build-import` 在 zip **旁边**写一份 sidecar（**不进 zip**，导入器不可见），供
+`--self-check` 强制「缺失 mod」类问题：
+
+```json
+{
+  "tool_version": 3,
+  "mc_version": "1.21.1",
+  "loader_id": "neoforge-21.1.248",
+  "version": "1.4",
+  "files": [{"jar": "mods/xxx.jar", "canonical": "xxx.jar",
+             "project_id": 123, "file_id": 456, "how": "name+sha1"}],
+  "overrides_mods": ["mods/foo.jar", "mods/[DLC] bar.jar.disabled"],
+  "excluded": ["mods/记得删 baz.jar"]
+}
+```
+
+verify 的三验：
+
+| # | 检查 | 失败即 |
+| --- | --- | --- |
+| ① | 仓库 tracked `mods/`（含 `.disabled`）规范化名必须 ∈ `files[].jar` ∪ `overrides_mods` ∪ `excluded` | **FAIL**（缺 mod 静默漏过） |
+| ② | `sidecar.files` 的 `(project_id, file_id)` 集合 == `manifest.files` 集合 | **FAIL** |
+| ③ | `sidecar.overrides_mods` == 包内 `overrides/mods/` 文件名集合 | **FAIL** |
+
+sidecar 与 zip 必须成对保存（CI artifact 两个都传）；改名/搬动 zip 时把 sidecar 一起带
+走即可，`--buildinfo` 可显式指定路径。
 
 报告：stdout 人类可读摘要 + `--report` 指定的 JSON（`verdict`、各项计数、WARN 清单）。
 
@@ -291,9 +331,10 @@ jar 自动交给 packwiz detect 重新解析（新 file id 追加进 `files[]`�
 
 | 场景 | 结果 |
 | --- | --- |
-| `selftest` | PASS（cf_map 225 条、唯一 (projectID,fileID) 225；文件名规范化 6 例；packwiz sha256 匹配） |
-| `build-import --version 1.4` | 232.26 MB / 3,793 条目 / 2,802 文件，22.0 s；`files` 228（cf_map 213 + packwiz 15）；`overrides/mods` 11；modlist 228 项 |
-| `verify-import --reference import14.zip` | **PASS** exit 0：垃圾 0 / 结构缺失 0 / 无法归属 0；sha256 抽样 200 不一致 0；`files` 相同 213 · 新增 15 · 减少 12；modlist 228 项 `files` 一致 ✓ |
+| `selftest` | PASS（cf_map 225 条、唯一 (projectID,fileID) 225；文件名规范化 6 例；packwiz sha256 匹配；端到端场景 3 例：光影回退 PASS / 缺 mod FAIL / 截断 config FAIL） |
+| `build-import --version 1.4` | 232.26 MB / 3,793 条目 / 2,802 文件，23.7 s；`files` 228（cf_map 213 + packwiz 15）；`overrides/mods` 11；modlist 228 项；sidecar `files` 228 / `overrides_mods` 11 / `excluded` 4 |
+| `verify-import --reference import14.zip` | **PASS** exit 0：垃圾 0 / 结构缺失 0 / 无法归属 0；sha256 抽样 200 不一致 0；`files` 相同 213 · 新增 15 · 减少 12；modlist 228 项 `files` 一致 ✓；sidecar 三验 232/232 覆盖、228==228、11==11 |
+| `verify-import --self-check` | **PASS** exit 0：全量 sha256 比对 2,799 文件不一致 0；sidecar 三验通过 |
 
 `files` 与参照的差集全部可由「main 演进」解释：减少的 12 个是仓库已升级版本的 mod
 （旧 file id 不再适用），新增的 15 个是 packwiz 重新解析出的新 file id，工具按口径只
