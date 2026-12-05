@@ -160,7 +160,7 @@ jobs:
           PY
           df -h . >> "$GITHUB_STEP_SUMMARY" || true
 
-      - name: 自检（结构 / 垃圾 / mods 归属 / sha256 抽样）
+      - name: 自检（结构 / 垃圾 / mods 归属 / 全量 sha256 / sidecar 三验）
         env:
           VER: ${{ steps.ver.outputs.version }}
         run: |
