@@ -21,6 +21,7 @@ on:
     paths:
       - "tools/modpack/**"
       - "mods/**"
+      - "shaderpacks/**"
       - "config/**"
       - "kubejs/**"
       - "template/**"
@@ -69,9 +70,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 工具自检（packwiz 二进制 / cf_map / 文件名规范化，不联网）
+      - name: 工具自检（packwiz 二进制 / cf_map / 文件名规范化 + 端到端场景，不联网）
         run: |
           set -euo pipefail
+          # packwiz 以 100755 提交，chmod 只是兜底（防止宿主 umask 影响）
           chmod +x tools/modpack/bin/packwiz
           python3 tools/modpack/import_build.py selftest --repo . 2>&1 | tee selftest.log
 
@@ -197,6 +199,7 @@ jobs:
           name: beloong-import-${{ steps.ver.outputs.version }}
           path: |
             dist/『化龍』导入包-*.zip
+            dist/『化龍』导入包-*.zip.buildinfo.json
             dist/build.json
             dist/verify-selfcheck.json
             build.log
