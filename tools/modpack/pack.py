@@ -1093,6 +1093,331 @@ def cmd_verify(args, rules: Rules) -> int:
 
 
 # ---------------------------------------------------------------------------
+# verify --self-check：CI 无原始参照包时的降级自检
+# ---------------------------------------------------------------------------
+
+def cmd_selfcheck(args, rules: Rules) -> int:
+    """以 base zip 为静态层基准、仓库 tracked 为内容层基准的自检。
+
+    CI 里没有作者原始懒人包，verify 的「与参照包对拍」无法执行。本模式把
+    静态层基准换成 build 用的 base zip（它是参照包静态层的逐条拷贝，带同样
+    的 sha256），仍然做五件事：
+      ① base zip ↔ 产出：条目/大小逐条比对（隐私重置允许大小改写）；
+      ② 运行垃圾必须 0 + 隐私文件必须等于 privacy_resets + 产出条目必须可归类；
+      ③ 内容层 vs 仓库 tracked：多出/缺失/大小不符必须全 0；
+      ④ sha256 抽样：静态层 vs base、内容层 vs 仓库各 200；
+      ⑤ 版本 json 的 assetIndex 必须与随包 assets/indexes/<id>.json 自洽
+         （sha1/size/totalSize/url）。
+    """
+    t0 = time.time()
+    out_path = Path(args.output).resolve()
+    base_path = Path(args.base).resolve()
+    repo = resolve_repo(args.repo)
+    failures: list[str] = []
+
+    with zipfile.ZipFile(base_path) as bz, zipfile.ZipFile(out_path) as oz:
+        base_infos = bz.infolist()
+        out_infos = oz.infolist()
+        out_names = {i.filename: i for i in out_infos}
+        out_dirs = {n for n, i in out_names.items() if i.is_dir()}
+
+        tops = {i.filename.split("/")[0] for i in out_infos if i.filename}
+        tops.discard("")
+        if len(tops) != 1:
+            raise SystemExit(f"产出 zip 顶层目录应唯一，实际: {sorted(tops)}")
+        out_top = tops.pop()
+        m = re.fullmatch(r"BeLoong-(.+)", out_top)
+        if not m:
+            raise SystemExit(f"产出 zip 顶层目录不符合 BeLoong-<ver>: {out_top}")
+        ver = m.group(1)
+        out_token = rules.out_token(ver)
+        clf_out = Classifier(rules, out_token)
+        expect_top = rules.out_top(ver)
+        if out_top != expect_top:
+            failures.append(f"顶层目录 {out_top} != 预期 {expect_top}")
+
+        resets = rules.data.get("privacy_resets", {})
+
+        # ---------------- ① base zip → 产出：结构 / 大小 ----------------
+        missing, size_mismatch, rewrites = [], [], []
+        base_names: set[str] = set()
+        for info in base_infos:
+            mapped = remap_name(info.filename, rules.ref_top, rules.ref_token,
+                                out_top, out_token)
+            base_names.add(mapped)
+            if info.is_dir():
+                if mapped not in out_dirs:
+                    missing.append({"path": mapped, "kind": "dir"})
+                continue
+            oi = out_names.get(mapped)
+            if oi is None or oi.is_dir():
+                missing.append({"path": mapped, "kind": "file", "base_size": info.file_size})
+            elif oi.file_size != info.file_size:
+                rel_mapped = mapped[len(out_top) + 1:]
+                if rel_mapped in resets:
+                    rewrites.append({"path": mapped, "base_size": info.file_size,
+                                     "out_size": oi.file_size, "reason": "privacy-reset"})
+                else:
+                    size_mismatch.append({"path": mapped, "base_size": info.file_size,
+                                          "out_size": oi.file_size})
+
+        # ---------------- ② 垃圾 / 隐私 / 归类 ----------------
+        junk_found, unknown_out, excluded_present = [], [], []
+        content_out: dict[str, zipfile.ZipInfo] = {}
+        base_names_out: set[str] = set()
+        for name, info in out_names.items():
+            cls, rel, cat = clf_out.classify(name)
+            if cls == CLS_JUNK:
+                junk_found.append({"path": name, "category": cat,
+                                   "kind": "dir" if info.is_dir() else "file"})
+            elif cls == CLS_EXCLUDED:
+                excluded_present.append({"path": name, "reason": cat})
+            elif cls == CLS_EXCLUDED_DIR:
+                pass
+            elif cls == CLS_UNKNOWN:
+                unknown_out.append({"path": name})
+            elif cls == CLS_CONTENT:
+                if not info.is_dir():
+                    content_out[rel] = info
+            elif cls in BASE_CLASSES:
+                base_names_out.add(name)
+        unexpected_base = sorted(base_names_out - base_names)
+
+        privacy: dict[str, object] = {"checked": False}
+        for rel_path, want in resets.items():
+            member = f"{out_top}/{rel_path}"
+            if member not in out_names:
+                failures.append(f"隐私文件缺失：{member}")
+                continue
+            try:
+                got = json.loads(oz.read(member).decode("utf-8"))
+            except Exception as exc:  # noqa: BLE001 - 报告里如实记录
+                failures.append(f"隐私文件无法解析 JSON：{member}（{exc}）")
+                continue
+            privacy = {"checked": True, "path": member, "ok": got == want}
+            if got != want:
+                failures.append(f"隐私文件未重置：{member} 与 rules.privacy_resets 不一致")
+
+        if missing:
+            failures.append(f"静态层缺失 {len(missing)} 个条目")
+        if size_mismatch:
+            failures.append(f"静态层大小不一致 {len(size_mismatch)} 个")
+        if unexpected_base:
+            failures.append(f"产出里多出 {len(unexpected_base)} 个静态层条目（base 里没有）")
+        if unknown_out:
+            failures.append(f"产出里有 {len(unknown_out)} 个无法归类的条目")
+        if junk_found:
+            failures.append(f"产出里出现运行垃圾 {len(junk_found)} 个条目")
+
+        # ---------------- ③ 内容层 vs 仓库 tracked ----------------
+        tracked = git_ls_tree(repo, args.ref)
+        repo_content: dict[str, int] = {}
+        for entry in rules.whitelist():
+            p = entry["repo"]
+            if entry["type"] == "dir":
+                for tp, size in tracked.items():
+                    if tp.startswith(p.rstrip("/") + "/"):
+                        repo_content[tp] = size
+            elif p in tracked:
+                repo_content[entry["target"].format(
+                    ver=ver, token=out_token)] = tracked[p]
+        out_only = sorted(set(content_out) - set(repo_content))
+        missing_content = sorted(set(repo_content) - set(content_out))
+        size_bad = sorted(k for k in set(content_out) & set(repo_content)
+                          if content_out[k].file_size != repo_content[k]
+                          and not k.endswith(f"BeLoong {ver}.json"))
+        content_vs_repo = {
+            "available": True,
+            "repo_content_files": len(repo_content),
+            "out_content_files": len(content_out),
+            "out_only": out_only[:100], "out_only_count": len(out_only),
+            "missing": missing_content[:100], "missing_count": len(missing_content),
+            "size_mismatch": size_bad[:100], "size_mismatch_count": len(size_bad),
+        }
+        if out_only:
+            failures.append(f"产出内容层多出 {len(out_only)} 个仓库没有的文件")
+        if missing_content:
+            failures.append(f"产出内容层缺少 {len(missing_content)} 个仓库 tracked 文件")
+        if size_bad:
+            failures.append(f"产出内容层有 {len(size_bad)} 个文件大小与仓库不一致")
+
+        # ---------------- ④ sha256 抽样 ----------------
+        rng = random.Random(args.seed)
+        sample_n = args.sample_size
+        reset_members = {f"{out_top}/{r}" for r in resets}
+
+        static_cands = []
+        for info in base_infos:
+            if info.is_dir():
+                continue
+            mapped = remap_name(info.filename, rules.ref_top, rules.ref_token,
+                                out_top, out_token)
+            if mapped in reset_members:
+                continue
+            oi = out_names.get(mapped)
+            if oi is not None and oi.file_size == info.file_size:
+                static_cands.append((info.filename, mapped))
+        static_cands.sort()
+        rng.shuffle(static_cands)
+        static_sample = {"sampled": 0, "mismatch": []}
+        for bname, oname in static_cands[:sample_n]:
+            static_sample["sampled"] += 1
+            if sha256_bytes(bz.read(bname)) != sha256_bytes(oz.read(oname)):
+                static_sample["mismatch"].append({"path": oname})
+        if static_sample["mismatch"]:
+            failures.append(f"静态层抽样 {len(static_sample['mismatch'])} 个 sha256 不一致")
+
+        content_sample = {"sampled": 0, "mismatch": [], "missing_repo": []}
+        cands = sorted(k for k in set(content_out) & set(repo_content)
+                       if content_out[k].file_size == repo_content[k]
+                       and not k.endswith(f"BeLoong {ver}.json"))
+        rng.shuffle(cands)
+        for relp in cands[:sample_n]:
+            out_member = f"{out_top}/{rules.version_dir(ver)}/{relp}"
+            if out_member not in out_names:
+                content_sample["mismatch"].append({"path": out_member,
+                                                   "reason": "missing-in-output"})
+                continue
+            src = repo / relp
+            if not src.is_file():
+                content_sample["missing_repo"].append(relp)
+                continue
+            content_sample["sampled"] += 1
+            if sha256_bytes(oz.read(out_member)) != sha256_file(src):
+                content_sample["mismatch"].append({"path": out_member,
+                                                   "reason": "output!=repo"})
+        if content_sample["mismatch"]:
+            failures.append(f"内容层抽样 {len(content_sample['mismatch'])} 个 sha256 与仓库不一致")
+
+        # ---------------- ⑤ assetIndex 自洽 ----------------
+        asset_index: dict[str, object] = {"checked": False}
+        vjson_member = f"{out_top}/{rules.version_dir(ver)}/{out_token}.json"
+        try:
+            vjson = json.loads(oz.read(vjson_member).decode("utf-8"))
+        except KeyError:
+            failures.append(f"版本 json 缺失：{vjson_member}")
+        else:
+            decl = vjson.get("assetIndex") or {}
+            aid = decl.get("id")
+            if not aid:
+                failures.append("版本 json 缺少 assetIndex.id")
+            else:
+                idx_member = f"{out_top}/.minecraft/assets/indexes/{aid}.json"
+                try:
+                    raw = oz.read(idx_member)
+                except KeyError:
+                    failures.append(f"随包资源索引缺失：{idx_member}")
+                else:
+                    sha1 = hashlib.sha1(raw).hexdigest()
+                    idx = json.loads(raw)
+                    total = sum(o.get("size", 0) for o in idx.get("objects", {}).values())
+                    ok = (decl.get("sha1") == sha1 and decl.get("size") == len(raw)
+                          and decl.get("totalSize") == total
+                          and str(decl.get("url", "")).endswith(f"/{sha1}/{aid}.json"))
+                    asset_index = {
+                        "checked": True, "id": aid, "ok": ok,
+                        "declared_sha1": decl.get("sha1"), "actual_sha1": sha1,
+                        "declared_size": decl.get("size"), "actual_size": len(raw),
+                        "declared_total": decl.get("totalSize"), "actual_total": total,
+                        "url": decl.get("url"),
+                    }
+                    if not ok:
+                        failures.append("assetIndex 与随包索引不一致"
+                                        "（sha1/size/totalSize/url 任一不符）")
+
+        # ---------------- 汇总 ----------------
+        out_files = [i for i in out_infos if not i.is_dir()]
+        structure = {
+            "base_layer_files_checked": sum(1 for i in base_infos if not i.is_dir()),
+            "missing": missing[:200], "missing_count": len(missing),
+            "size_mismatch": size_mismatch[:200],
+            "size_mismatch_count": len(size_mismatch),
+            "expected_rewrites": rewrites[:50],
+            "expected_rewrite_count": len(rewrites),
+            "unexpected_base_entries": unexpected_base[:200],
+            "unexpected_base_count": len(unexpected_base),
+            "unknown_output_entries": unknown_out[:200],
+            "unknown_output_count": len(unknown_out),
+            "content_layer_vs_repo": content_vs_repo,
+        }
+        report = OrderedDict([
+            ("tool", "tools/modpack/pack.py verify --self-check"),
+            ("tool_version", TOOL_VERSION),
+            ("generated_at", time.strftime("%Y-%m-%dT%H:%M:%S%z")),
+            ("rules", str(rules.path)),
+            ("output", {
+                "path": str(out_path), "version": ver, "top_dir": out_top,
+                "entries": len(out_infos), "files": len(out_files),
+                "uncompressed_bytes": sum(i.file_size for i in out_infos),
+                "size": out_path.stat().st_size,
+            }),
+            ("base", {
+                "path": str(base_path), "entries": len(base_infos),
+                "files": sum(1 for i in base_infos if not i.is_dir()),
+                "size": base_path.stat().st_size,
+            }),
+            ("verdict", "FAIL" if failures else "PASS"),
+            ("failures", failures),
+            ("structure", {
+                "base_layer_files_checked": sum(1 for i in base_infos if not i.is_dir()),
+                "missing": missing[:200], "missing_count": len(missing),
+                "size_mismatch": size_mismatch[:200],
+                "size_mismatch_count": len(size_mismatch),
+                "expected_rewrites": rewrites[:50],
+                "expected_rewrite_count": len(rewrites),
+                "unexpected_base_entries": unexpected_base[:200],
+                "unexpected_base_count": len(unexpected_base),
+                "unknown_output_entries": unknown_out[:200],
+                "unknown_output_count": len(unknown_out),
+                "content_layer_vs_repo": content_vs_repo,
+            }),
+            ("junk", {"count": len(junk_found), "found": junk_found[:200]}),
+            ("privacy", privacy),
+            ("expected_excluded", {
+                "present_in_output": excluded_present[:200],
+                "present_in_output_count": len(excluded_present),
+            }),
+            ("sha256_sample", {"content": content_sample, "static": static_sample,
+                               "seed": args.seed, "sample_size": sample_n}),
+            ("asset_index", asset_index),
+        ])
+
+    log("=" * 72)
+    log(f"self-check 报告：{report['verdict']}（无参照包，基准 = base zip + 仓库 tracked）")
+    log(f"  产出  {out_path}")
+    log(f"        版本 {ver}，条目 {report['output']['entries']}，"
+        f"文件 {report['output']['files']}，解压后 {human(report['output']['uncompressed_bytes'])}，"
+        f"压缩后 {human(report['output']['size'])}")
+    log(f"  基准  {base_path}（{human(report['base']['size'])}）")
+    log("① 结构（base→产出）："
+        f"缺失 {structure['missing_count']}，大小不符 {structure['size_mismatch_count']}，"
+        f"多余 {structure['unexpected_base_count']}，未归类 {structure['unknown_output_count']}"
+        f"（隐私改写 {structure['expected_rewrite_count']}）")
+    log(f"   内容层 vs 仓库：多出 {content_vs_repo['out_only_count']}，"
+        f"缺失 {content_vs_repo['missing_count']}，"
+        f"大小不符 {content_vs_repo['size_mismatch_count']}")
+    log(f"② 运行垃圾：{len(junk_found)} 个；隐私重置 {privacy}")
+    log(f"④ sha256 抽样：静态层 {static_sample['sampled']} 个（不一致 "
+        f"{len(static_sample['mismatch'])}），内容层 {content_sample['sampled']} 个（不一致 "
+        f"{len(content_sample['mismatch'])}）")
+    log(f"⑤ assetIndex：{asset_index}")
+    if failures:
+        log("FAIL 原因：")
+        for f in failures:
+            log(f"  - {f}")
+    log(f"用时 {time.time() - t0:.1f}s")
+
+    if args.report:
+        rp = Path(args.report).resolve()
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        with open(rp, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=1)
+            fh.write("\n")
+        log(f"JSON 报告：{rp}（{human(rp.stat().st_size)}）")
+    return 0 if not failures else 2
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1126,10 +1451,15 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--keep-staging", action="store_true", help="保留 staging 目录便于排查")
 
     v = sub.add_parser("verify", parents=[common],
-                       help="对拍产出 zip 与参照 zip / 仓库")
+                       help="对拍产出 zip 与参照 zip / 仓库（无参照包时用 --self-check）")
     v.add_argument("--output", required=True, help="待验证的产出 zip")
-    v.add_argument("--reference", required=True, help="参照懒人包 zip")
-    v.add_argument("--repo", default=None, help="仓库路径（提供后启用③内容差异与④抽样）")
+    v.add_argument("--reference", default=None,
+                   help="参照懒人包 zip（与 --self-check 二选一）")
+    v.add_argument("--self-check", action="store_true",
+                   help="无参照包自检：以 --base 为静态层基准（需同时给 --repo）")
+    v.add_argument("--base", default=None,
+                   help="--self-check 模式下的 base zip（静态层基准 + sha256 抽样来源）")
+    v.add_argument("--repo", default=None, help="仓库路径（提供后启用内容层对拍与抽样）")
     v.add_argument("--ref", default="HEAD", help="仓库 git ref（默认 HEAD）")
     v.add_argument("--report", default=None, help="JSON 报告输出路径")
     v.add_argument("--sample-size", type=int, default=200, help="④ 抽样数量（默认 200）")
@@ -1146,6 +1476,14 @@ def main(argv=None) -> int:
     if args.cmd == "build":
         return cmd_build(args, rules)
     if args.cmd == "verify":
+        if args.self_check:
+            if not args.base:
+                parser.error("--self-check 需要 --base <base zip>")
+            if not args.repo:
+                parser.error("--self-check 需要 --repo <仓库路径>（内容层对拍）")
+            return cmd_selfcheck(args, rules)
+        if not args.reference:
+            parser.error("verify 需要 --reference <参照 zip>，或用 --self-check --base ...")
         return cmd_verify(args, rules)
     parser.error("unknown command")
     return 1

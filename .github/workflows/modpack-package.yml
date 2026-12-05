@@ -1,0 +1,254 @@
+name: modpack-package
+
+# 化龍整合包自动打包。
+#   push main        → 打包 + 自检，产物只进 workflow artifact（7 天）
+#   workflow_dispatch→ 打包 + 自检，publish=true 时把 zip 发到 release（tag beloong-<ver>）
+#   push tag v*/beloong-* → 打包 + 自检 + 把 zip 发到该 tag 的 release
+# base 静态层固定从 Release 资产 beloong-base-runtime-v1 下载，规则改动不改 URL。
+
+on:
+  push:
+    branches: [main]
+    # 只让内容层关键目录 / 打包工具 / CHANGELOG（版本号来源）触发，文档改动不打包。
+    paths:
+      - "mods/**"
+      - "config/**"
+      - "kubejs/**"
+      - "hotai/**"
+      - "ldlib2/**"
+      - "shaderpacks/**"
+      - "template/**"
+      - "resourcepacks/**"
+      - "options.txt"
+      - "BeLoong.jar"
+      - "BeLoong.json"
+      - "CHANGELOG.md"
+      - "tools/modpack/**"
+      - ".github/workflows/modpack-package.yml"
+    # tag 推送不走 paths 过滤（GitHub 语义：paths 只作用于分支推送）。
+    tags:
+      - "v*"
+      - "beloong-*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号（留空 = 从 CHANGELOG.md 解析）"
+        required: false
+        default: ""
+      publish:
+        description: "是否把产物上传到 Release（tag beloong-<ver>）"
+        type: boolean
+        default: false
+      dry_run:
+        description: "只打包 + 自检，不上传 artifact（排查用）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # tag / release 需要
+
+concurrency:
+  group: modpack-package-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASES_REPO: ${{ github.repository }}
+  BASE_TAG: beloong-base-runtime-v1
+  BASE_URL: https://github.com/wuhanhao456/BeLoong/releases/download/beloong-base-runtime-v1/beloong-base-runtime-1.4.zip
+  BASE_MANIFEST_URL: https://github.com/wuhanhao456/BeLoong/releases/download/beloong-base-runtime-v1/base_manifest.json
+  # GitHub Release 单文件硬上限（2 GiB），超过则只能留在 workflow artifact。
+  RELEASE_FILE_LIMIT: "2147483648"
+  WARN_LIMIT: "2093796556"   # 1.95 GiB，逼近上限时告警
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # pack.py 用 git ls-tree / git archive，需要完整历史与 tag
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 解析版本号
+        id: ver
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re
+          ver = ""
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              tag = os.environ["GITHUB_REF_NAME"]
+              # beloong-base-runtime-v1 这类基础设施 tag 不允许走发版路径
+              if tag == "beloong-base-runtime-v1":
+                  raise SystemExit("beloong-base-runtime-v1 是 base 层 tag，不打包")
+              ver = re.sub(r"^(?:v|beloong-)", "", tag)
+          elif (os.environ.get("INPUT_VERSION") or "").strip():
+              ver = os.environ["INPUT_VERSION"].strip()
+          if not ver:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+              pat = re.compile(r"^## \[([^\]]+)\]", re.M)
+              for m in pat.finditer(text):
+                  tag = m.group(1).strip()
+                  if tag.lower() in {"unreleased"}:
+                      continue
+                  ver = tag
+                  break
+          if not ver:
+              raise SystemExit("无法解析版本号：请在 workflow_dispatch 里填 version，或检查 CHANGELOG.md")
+          if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z._+-]*", ver):
+              raise SystemExit(f"版本号不合法: {ver!r}")
+          print(f"version={ver}")
+          PY
+
+      - name: 下载并校验 base 静态层
+        run: |
+          set -euo pipefail
+          echo "## 磁盘（下载前）" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          df -h . >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          curl -fL --retry 3 --retry-delay 5 -o base.zip "$BASE_URL"
+          curl -fL --retry 3 --retry-delay 5 -o base_manifest.json "$BASE_MANIFEST_URL"
+          python3 - <<'PY'
+          import hashlib, json, os, sys
+          m = json.load(open("base_manifest.json", encoding="utf-8"))
+          want = m.get("base_zip_sha256")
+          want_size = m.get("base_zip_size")
+          if not want:
+              sys.exit("base_manifest.json 缺少 base_zip_sha256 —— 不臆造，拒绝继续")
+          h = hashlib.sha256()
+          n = 0
+          with open("base.zip", "rb") as fh:
+              for chunk in iter(lambda: fh.read(1 << 20), b""):
+                  h.update(chunk)
+                  n += len(chunk)
+          got = h.hexdigest()
+          print(f"base.zip: {n} B  sha256={got}")
+          if got != want:
+              sys.exit(f"base sha256 不匹配：manifest={want} 实际={got}")
+          if want_size is not None and n != want_size:
+              sys.exit(f"base 大小不匹配：manifest={want_size} 实际={n}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(f"\n- base.zip：{n} B，sha256 `{got}`（与 manifest 一致）\n")
+          PY
+
+      - name: 打包
+        id: build
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          python3 tools/modpack/pack.py build \
+            --base base.zip --repo . \
+            --version "$VER" \
+            --out "dist/『化龍』懒人包-$VER.zip" 2>&1 | tee build.log
+          ZIP="dist/『化龍』懒人包-$VER.zip"
+          SIZE=$(stat -c%s "$ZIP")
+          export SIZE
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          df -h . >> "$GITHUB_STEP_SUMMARY" || true
+          python3 - <<'PY'
+          import os
+          size = int(os.environ["SIZE"])
+          gib = size / 1024 ** 3
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(f"\n- 产出 zip：{size} B（{gib:.3f} GiB）\n")
+          print(f"产出 {size} B（{gib:.3f} GiB）")
+          if size > int(os.environ["RELEASE_FILE_LIMIT"]):
+              raise SystemExit("产出超过 GitHub Release 单文件 2 GiB 上限，打包失败（需缩排除表/降体积）")
+          if size > int(os.environ["WARN_LIMIT"]):
+              print("::warning::产出 >1.95 GiB，逼近 Release 2 GiB 上限")
+          PY
+
+      - name: 自检（结构 / 垃圾 / 隐私 / 内容层 / assetIndex / sha256 抽样）
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 tools/modpack/pack.py verify --self-check \
+            --output "dist/『化龍』懒人包-$VER.zip" \
+            --base base.zip --repo . \
+            --report dist/verify-selfcheck.json 2>&1 | tee -a build.log
+          python3 - <<'PY'
+          import json, os
+          r = json.load(open("dist/verify-selfcheck.json", encoding="utf-8"))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+              fh.write(f"\n- self-check：**{r['verdict']}**"
+                       f"（静态层缺失 {r['structure']['missing_count']}，"
+                       f"垃圾 {r['junk']['count']}，"
+                       f"内容层多出/缺失 {r['structure']['content_layer_vs_repo']['out_only_count']}/"
+                       f"{r['structure']['content_layer_vs_repo']['missing_count']}，"
+                       f"assetIndex {'OK' if r['asset_index'].get('ok') else 'FAIL'}）\n")
+          PY
+
+      - name: 上传 artifact
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: beloong-modpack-${{ steps.ver.outputs.version }}
+          path: |
+            dist/『化龍』懒人包-*.zip
+            dist/verify-selfcheck.json
+            build.log
+          retention-days: 7
+          compression-level: 0   # zip 已压缩，避免二次压缩
+          if-no-files-found: error
+
+      - name: 失败现场
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failure-logs-${{ github.run_id }}
+          path: |
+            build.log
+            dist/verify-selfcheck.json
+            dist/*.json
+          retention-days: 3
+          if-no-files-found: ignore
+
+      - name: 发布到 Release
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIP="dist/『化龍』懒人包-$VER.zip"
+          SIZE=$(stat -c%s "$ZIP")
+          if [ "$SIZE" -gt "$RELEASE_FILE_LIMIT" ]; then
+            {
+              echo ""
+              echo "### 发布跳过：超过 2 GiB"
+              echo "产物 ${SIZE} B 超过 GitHub Release 单文件上限 ${RELEASE_FILE_LIMIT} B，本 run 仅保留 workflow artifact。"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="beloong-$VER"
+          fi
+          if gh release view "$TAG" --repo "$RELEASES_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --repo "$RELEASES_REPO" --clobber
+            echo "已更新 release $TAG 的资产：$(basename "$ZIP")" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              gh release create "$TAG" "$ZIP" --repo "$RELEASES_REPO" --verify-tag \
+                --title "『化龍』懒人包 $VER" \
+                --notes "CI 自动打包（commit ${GITHUB_SHA}）。"
+            else
+              gh release create "$TAG" "$ZIP" --repo "$RELEASES_REPO" --target "$GITHUB_SHA" \
+                --title "『化龍』懒人包 $VER" \
+                --notes "CI 自动打包（commit ${GITHUB_SHA}）。"
+            fi
+            echo "已创建 release $TAG 并上传 $(basename "$ZIP")" >> "$GITHUB_STEP_SUMMARY"
+          fi
